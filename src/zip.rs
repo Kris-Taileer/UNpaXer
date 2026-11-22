@@ -263,6 +263,7 @@ struct Local {
     compressed: u64,
     name: Vec<u8>,
     data: u64,
+    zip64: bool,
 }
 
 impl Local {
@@ -298,6 +299,7 @@ impl Local {
             compressed,
             name,
             data: offset + length,
+            zip64: [le32(&header, 22), le32(&header, 18)].contains(&u32::MAX),
         })
     }
 }
@@ -324,18 +326,18 @@ impl Entry {
         }
     }
 
-    pub fn recover_local(input: &mut File, offset: u64, end: u64) -> Result<(Self, Span), Problem> {
+    pub fn recover_local(
+        input: &mut File,
+        offset: u64,
+        end: u64,
+    ) -> Result<(Self, Span, Option<bool>), Problem> {
         let local = Local::read(input, offset, end)?;
         if &local.signature != LOCAL {
             return Err(invalid("invalid ZIP local signature"));
         }
-        if local.flags & 8 != 0 {
-            return Err(Problem::Unsupported(
-                "ZIP data descriptor without a central directory".into(),
-            ));
-        }
+        let descriptor = (local.flags & 8 != 0).then_some(local.zip64);
         if local.compressed > end - local.data
-            || (local.method == 0 && local.size != local.compressed)
+            || (descriptor.is_none() && local.method == 0 && local.size != local.compressed)
         {
             return Err(invalid("invalid ZIP local compressed data range"));
         }
@@ -347,16 +349,123 @@ impl Entry {
                 compressed: local.compressed,
                 crc: local.crc,
                 header_offset: offset,
-                directory: local.name.ends_with(b"/") && local.size == 0 && local.compressed == 0,
+                directory: descriptor.is_none()
+                    && local.name.ends_with(b"/")
+                    && local.size == 0
+                    && local.compressed == 0,
                 raw_name: local.name,
                 flags: local.flags,
             },
             Span {
                 offset: local.data,
-                length: local.compressed,
+                length: if descriptor.is_some() && local.compressed == 0 {
+                    end - local.data
+                } else {
+                    local.compressed
+                },
             },
+            descriptor,
         ))
     }
+}
+
+pub(crate) fn locate_stored_descriptor(
+    input: &mut File,
+    data: Span,
+    zip64: bool,
+    budget: &mut Budget,
+) -> Result<Span, Problem> {
+    let mut window = data;
+    window.length = data
+        .length
+        .min(crate::archive::MAX_INPUT)
+        .min(budget.decoder_left);
+    let bytes = crate::archive::archive_bytes(input, window, budget)?;
+    let width = if zip64 { 20 } else { 12 };
+    let mut candidates = Vec::new();
+    let mut add_candidate = |payload_end: usize, metadata: usize| -> Result<(), Problem> {
+        budget.charge_entry()?;
+        candidates.push((payload_end, metadata));
+        Ok(())
+    };
+    for position in memchr::memmem::find_iter(&bytes, b"PK\x07\x08") {
+        if bytes.len() - position >= width + 4 {
+            add_candidate(position, position + 4)?;
+        }
+    }
+    for marker in [LOCAL, CENTRAL] {
+        for position in memchr::memmem::find_iter(&bytes, marker) {
+            if let Some(end) = position.checked_sub(width) {
+                add_candidate(end, end)?;
+            }
+        }
+    }
+    if window.length == data.length
+        && let Some(end) = bytes.len().checked_sub(width)
+    {
+        add_candidate(end, end)?;
+    }
+    candidates.sort_unstable();
+    let mut crc = crc32fast::Hasher::new();
+    let mut checked = 0;
+    for (end, metadata) in candidates {
+        budget.check_time()?;
+        for chunk in bytes[checked..end].chunks(64 * 1024) {
+            budget.check_time()?;
+            crc.update(chunk);
+        }
+        checked = end;
+        let trailer = &bytes[metadata..];
+        let length = end as u64;
+        let (compressed, decoded) = descriptor_sizes(trailer, zip64);
+        if compressed == length && decoded == length && le32(trailer, 0) == crc.clone().finalize() {
+            return Ok(Span {
+                offset: data.offset,
+                length,
+            });
+        }
+    }
+    if window.length < data.length {
+        return Err(Problem::Limited("stored ZIP descriptor search byte budget"));
+    }
+    Err(invalid("no matching descriptor for stored ZIP entry"))
+}
+
+fn descriptor_sizes(entry: &[u8], zip64: bool) -> (u64, u64) {
+    if zip64 {
+        (le64(entry, 4), le64(entry, 12))
+    } else {
+        (u64::from(le32(entry, 4)), u64::from(le32(entry, 8)))
+    }
+}
+
+pub(crate) fn verify_descriptor(
+    input: &mut File,
+    offset: u64,
+    end: u64,
+    zip64: bool,
+    decoded: &crate::Decoded,
+) -> Result<u64, Problem> {
+    let mut fields = [0; 24];
+    let count = (end - offset).min(fields.len() as u64) as usize;
+    read_at(input, offset, &mut fields[..count])?;
+    let length = if zip64 { 20 } else { 12 };
+    for prefix in [4, 0] {
+        if prefix == 4 && &fields[..4] != b"PK\x07\x08" || prefix + length > count {
+            continue;
+        }
+        let entry = &fields[prefix..];
+        let (compressed, size) = descriptor_sizes(entry, zip64);
+        if le32(entry, 0) == decoded.crc
+            && compressed == decoded.read
+            && size == decoded.output.size
+        {
+            return Ok(offset + (prefix + length) as u64);
+        }
+    }
+    Err(invalid(
+        "ZIP data descriptor CRC or sizes do not match decompressed entry",
+    ))
 }
 
 fn resolve_large_fields<const N: usize>(

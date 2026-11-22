@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
-use unpaxer::{Limits, Options, run_with_options};
+use unpaxer::{Limits, Options, run_with_stego};
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -22,6 +22,10 @@ struct Args {
     /// Use built-in parsers and decoders exclusively
     #[arg(long)]
     native_only: bool,
+
+    /// Search image sample bits and JPEG coefficients for hidden payloads
+    #[arg(long)]
+    stego: bool,
 
     /// Maximum number of transformations from the original input
     #[arg(long, default_value_t = Limits::default().max_depth)]
@@ -72,13 +76,14 @@ fn execute(args: Args) -> io::Result<()> {
         max_candidates: args.max_candidates,
         max_seconds: args.max_seconds,
     };
-    let report = run_with_options(
+    let report = run_with_stego(
         &args.input,
         &args.output,
         limits,
         Options {
             native_only: args.native_only,
         },
+        args.stego,
     )?;
     let mut stdout = io::BufWriter::new(io::stdout().lock());
     if args.json {

@@ -11,11 +11,30 @@ pub(crate) fn probe(
     offset: u64,
     budget: &mut Budget,
 ) -> Result<(Span, JpegImage), Problem> {
+    probe_inner(input, size, offset, budget, false)
+}
+
+pub(crate) fn probe_repaired(
+    input: &mut File,
+    size: u64,
+    offset: u64,
+    budget: &mut Budget,
+) -> Result<(Span, JpegImage), Problem> {
+    probe_inner(input, size, offset, budget, true)
+}
+
+fn probe_inner(
+    input: &mut File,
+    size: u64,
+    offset: u64,
+    budget: &mut Budget,
+    repair: bool,
+) -> Result<(Span, JpegImage), Problem> {
     let remaining = size - offset;
     let available = remaining.min(budget.decoder_left);
     input.seek(SeekFrom::Start(offset))?;
     let mut data = BufReader::with_capacity(32 * 1024, input.take(available));
-    let result = parse(&mut data, budget);
+    let result = parse(&mut data, budget, repair);
     let fetched = available - data.get_ref().limit();
     budget.decoder_left -= fetched;
     if available < remaining
@@ -31,8 +50,8 @@ pub(crate) fn probe(
     Ok((span, result?))
 }
 
-fn parse(source: &mut impl BufRead, budget: &Budget) -> Result<JpegImage, Problem> {
-    if read_segment_word(source)? != 0xffd8 {
+fn parse(source: &mut impl BufRead, budget: &Budget, repair: bool) -> Result<JpegImage, Problem> {
+    if read_segment_word(source)? != 0xffd8 && !repair {
         return Err(invalid("invalid JPEG start marker"));
     }
     let mut frame: Option<Frame> = None;

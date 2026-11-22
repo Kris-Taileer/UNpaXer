@@ -6,7 +6,7 @@ use std::process::Command;
 use flate2::write::{DeflateEncoder, GzEncoder, ZlibEncoder};
 use flate2::{Compression, GzBuilder};
 use tempfile::TempDir;
-use unpaxer::{Finding, Limits, Report, Span, Status, run};
+use unpaxer::{Finding, Limits, Options, Report, Span, Status, run, run_with_stego};
 
 const PAYLOAD: &[u8] = b"{\"device\":\"lab\",\"sample\":7}\n";
 
@@ -97,9 +97,52 @@ fn recovers_local_zip_entries_individually_without_a_directory() {
     );
 
     archive[6] |= 8;
-    let (_, report) = analyze(&archive, Limits::default());
-    assert_eq!(finding(&report, "zip-entry").status, Status::Unsupported);
-    assert_eq!(report.artifacts.len(), 1);
+    let (work, report) = analyze(&archive, Limits::default());
+    assert_eq!(finding(&report, "zip-entry").status, Status::Rejected);
+    assert_eq!(artifact(&work, &report, 1), PAYLOAD);
+}
+
+#[test]
+fn recovers_embedded_zip_descriptors_and_ignores_markers_in_stored_data() {
+    let stored = b"a PK\x07\x08 marker in the embedded file";
+    let mut input = b"carrier prefix".to_vec();
+    let start = input.len();
+    for (filename, payload, method, signature) in [
+        (b"first".as_slice(), stored.as_slice(), 0, true),
+        (b"second".as_slice(), PAYLOAD, 8, false),
+    ] {
+        let (mut archive, central) = zip(&[(filename, payload, method)]);
+        let descriptor = archive[14..26].to_vec();
+        archive[6] = 8;
+        archive[14..26].fill(0);
+        input.extend(&archive[..central]);
+        if signature {
+            input.extend(b"PK\x07\x08");
+        }
+        input.extend(descriptor);
+    }
+    let end = input.len();
+    input.extend(b"unrelated suffix");
+    let (work, report) = analyze(&input, Limits::default());
+    let container = finding(&report, "zip");
+    assert_eq!(container.status, Status::Partial);
+    assert_eq!(
+        container.span,
+        Some(Span {
+            offset: start as u64,
+            length: (end - start) as u64
+        })
+    );
+    assert_eq!(artifact(&work, &report, 1), stored);
+    assert_eq!(artifact(&work, &report, 2), PAYLOAD);
+    assert_eq!(
+        report
+            .findings
+            .iter()
+            .filter(|item| item.format == "zip-entry")
+            .count(),
+        2
+    );
 }
 
 #[test]
@@ -158,9 +201,15 @@ fn reads_zip64_offsets_and_extra_fields_for_embedded_members() {
     assert_eq!(artifact(&work, &report, 1), PAYLOAD);
 
     embedded[offset + end + 56 + 8] ^= 1;
-    let (_, report) = analyze(&embedded, Limits::default());
+    let (work, report) = analyze(&embedded, Limits::default());
     assert_eq!(finding(&report, "zip").status, Status::Rejected);
-    assert_eq!(report.artifacts.len(), 1);
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|item| item.format == "zip" && item.status == Status::Partial)
+    );
+    assert_eq!(artifact(&work, &report, 1), PAYLOAD);
 }
 
 #[test]
@@ -280,6 +329,164 @@ fn rejects_truncated_jpegs_and_unframed_marker_pairs() {
         assert_eq!(finding(&report, "jpeg").status, Status::Rejected);
         assert_eq!(report.artifacts.len(), 1);
     }
+}
+
+#[test]
+fn weak_image_signatures_do_not_use_the_candidate_budget_without_plausible_headers() {
+    let mut icon_like = [0; 22];
+    icon_like[2] = 1;
+    icon_like[4] = 1;
+    icon_like[10] = 67; // Invalid ICO plane count.
+    icon_like[14] = 32;
+    icon_like[18] = 22;
+    let image = jpeg(3, b"");
+    let mut input = b"BM".repeat(100);
+    input.extend(icon_like);
+    input.extend(&image);
+    let (work, report) = analyze(
+        &input,
+        Limits {
+            max_candidates: 2,
+            ..Limits::default()
+        },
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .all(|finding| finding.format == "jpeg")
+    );
+    assert_eq!(artifact(&work, &report, 1), image);
+}
+
+#[test]
+fn validates_exif_thumbnail_offsets_and_infers_supported_image_signatures() {
+    let thumbnail = jpeg(2, b"thumbnail");
+    let primary = jpeg(3, b"primary");
+    let mut exif = b"Exif\0\0II*\0\x08\0\0\0\0\0\x0e\0\0\0\x02\0".to_vec();
+    for (tag, value) in [(0x201u16, 44u32), (0x202, thumbnail.len() as u32)] {
+        exif.extend(tag.to_le_bytes());
+        exif.extend(4u16.to_le_bytes());
+        exif.extend(1u32.to_le_bytes());
+        exif.extend(value.to_le_bytes());
+    }
+    exif.extend([0; 4]);
+    exif.extend(&thumbnail);
+    let mut compound = vec![0xff, 0xd8, 0xff, 0xe1];
+    compound.extend((exif.len() as u16 + 2).to_be_bytes());
+    compound.extend(exif);
+    compound.extend(&primary[2..]);
+    let (work, report) = analyze(&compound, Limits::default());
+    let finding = finding(&report, "exif-thumbnail");
+    assert_eq!(finding.status, Status::Complete);
+    assert_eq!(artifact(&work, &report, finding.output.unwrap()), thumbnail);
+
+    let mut broken = compound.clone();
+    broken[..2].copy_from_slice(b"??");
+    let (work, report) = analyze(&broken, Limits::default());
+    let repaired = self::finding(&report, "image-signature-repair");
+    assert_eq!(repaired.status, Status::Complete);
+    assert_eq!(artifact(&work, &report, repaired.output.unwrap()), compound);
+}
+
+#[test]
+fn decodes_png_metadata_and_data_after_validated_scanlines() {
+    let compressed = zlib(PAYLOAD);
+    let mut metadata = b"payload\0\0".to_vec();
+    metadata.extend(&compressed);
+    let mut scanline = b"\0\x10\x20\x30".to_vec();
+    let extra = b"decoded IDAT trailer";
+    scanline.extend(extra);
+    let mut idat = zlib(&scanline);
+    let tail = b"raw IDAT trailer";
+    idat.extend(tail);
+    let mut input = png(1, 1, &idat);
+    let mut chunk = Vec::new();
+    png_chunk(&mut chunk, b"zTXt", &metadata);
+    input.splice(33..33, chunk);
+
+    let (work, report) = analyze_stego(&input);
+    let meta = finding(&report, "png-metadata");
+    assert_eq!(artifact(&work, &report, meta.output.unwrap()), PAYLOAD);
+    let tails = report
+        .findings
+        .iter()
+        .filter(|item| item.format == "png-idat-extra")
+        .collect::<Vec<_>>();
+    assert_eq!(tails.len(), 2);
+    assert_eq!(artifact(&work, &report, tails[0].output.unwrap()), extra);
+    assert_eq!(artifact(&work, &report, tails[1].output.unwrap()), tail);
+
+    let mut broken = input.clone();
+    broken[..8].fill(b'?');
+    let mut carrier = b"binary prefix".to_vec();
+    let offset = carrier.len() as u64;
+    carrier.extend(&broken);
+    carrier.extend(b"unrelated suffix");
+    let (work, report) = analyze(&carrier, Limits::default());
+    let fixed = finding(&report, "image-signature-repair");
+    assert_eq!(fixed.repair.as_ref().unwrap().offset, offset);
+    assert_eq!(artifact(&work, &report, fixed.output.unwrap()), input);
+    broken[29] ^= 1; // IHDR CRC.
+    let (_, report) = analyze(&broken, Limits::default());
+    assert_eq!(
+        finding(&report, "image-signature-repair").status,
+        Status::Rejected
+    );
+    assert_eq!(report.artifacts.len(), 1);
+}
+
+#[test]
+fn validates_lsb_payloads_and_keeps_text_hints_out_of_artifacts() {
+    let compressed = gzip(PAYLOAD);
+    let (work, report) = analyze_stego(&lsb_png(&compressed));
+    let payload = finding(&report, "stego-payload");
+    assert_eq!(payload.status, Status::Complete);
+    let transform = payload.stego.as_ref().unwrap();
+    assert_eq!(
+        (transform.channels, transform.order, transform.bit_plane),
+        ("R", "rows", 0)
+    );
+    assert_eq!(
+        artifact(&work, &report, payload.output.unwrap()),
+        compressed
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|entry| entry.format == "gzip" && entry.output.is_some())
+    );
+
+    let (work, report) = analyze_stego(&lsb_png_after(3, &compressed));
+    let shifted = finding(&report, "stego-payload");
+    assert_eq!(shifted.stego.as_ref().unwrap().skip_bits, 3);
+    assert_eq!(
+        artifact(&work, &report, shifted.output.unwrap()),
+        compressed
+    );
+
+    let text = b"This is a readable prefix without a verifiable file format.";
+    let (_, report) = analyze_stego(&lsb_png(text));
+    let hint = finding(&report, "stego-hint");
+    assert_eq!(hint.status, Status::Heuristic);
+    assert_eq!(
+        hint.detail.as_deref(),
+        Some(std::str::from_utf8(text).unwrap())
+    );
+    assert_eq!(report.artifacts.len(), 1);
+}
+
+#[test]
+fn recovers_a_verified_stream_from_jpeg_ac_coefficients() {
+    let compressed = gzip(PAYLOAD);
+    let image = jpeg_ac_fixture(&compressed);
+    let (work, report) = analyze_stego(&image);
+    let found = finding(&report, "stego-payload");
+    let transform = found.stego.as_ref().unwrap();
+    assert_eq!(transform.method, "jpeg-nonzero-ac-lsb");
+    assert_eq!(transform.channels, "component-1");
+    assert_eq!(artifact(&work, &report, found.output.unwrap()), compressed);
 }
 
 #[test]
@@ -560,6 +767,21 @@ fn analyze(input: &[u8], limits: Limits) -> (TempDir, Report) {
     (work, report)
 }
 
+fn analyze_stego(input: &[u8]) -> (TempDir, Report) {
+    let work = tempfile::tempdir().unwrap();
+    let path = work.path().join("input");
+    fs::write(&path, input).unwrap();
+    let report = run_with_stego(
+        &path,
+        &work.path().join("out"),
+        Limits::default(),
+        Options::default(),
+        true,
+    )
+    .unwrap();
+    (work, report)
+}
+
 fn artifact(work: &TempDir, report: &Report, id: usize) -> Vec<u8> {
     let dir = work.path().join("out");
     fs::read(dir.join(Path::new(report.artifacts[id].path.as_ref().unwrap()))).unwrap()
@@ -579,28 +801,112 @@ fn gzip(data: &[u8]) -> Vec<u8> {
     encoder.finish().unwrap()
 }
 
-fn jpeg(width: u8, comment: &[u8]) -> Vec<u8> {
-    fn segment(image: &mut Vec<u8>, marker: u8, bytes: &[u8]) {
-        image.extend([0xff, marker]);
-        image.extend((bytes.len() as u16 + 2).to_be_bytes());
-        image.extend(bytes);
-    }
+fn jpeg_segment(image: &mut Vec<u8>, marker: u8, bytes: &[u8]) {
+    image.extend([0xff, marker]);
+    image.extend((bytes.len() as u16 + 2).to_be_bytes());
+    image.extend(bytes);
+}
 
+fn jpeg(width: u8, comment: &[u8]) -> Vec<u8> {
     let mut image = vec![0xff, 0xd8];
-    segment(&mut image, 0xfe, comment);
+    jpeg_segment(&mut image, 0xfe, comment);
     let mut quantization = [1; 65];
     quantization[0] = 0;
-    segment(&mut image, 0xdb, &quantization);
-    segment(&mut image, 0xc0, &[8, 0, 1, 0, width, 1, 1, 0x11, 0]);
+    jpeg_segment(&mut image, 0xdb, &quantization);
+    jpeg_segment(&mut image, 0xc0, &[8, 0, 1, 0, width, 1, 1, 0x11, 0]);
     for table in [0, 0x10] {
         let mut huffman = [0; 18];
         huffman[0] = table;
         huffman[1] = 1;
-        segment(&mut image, 0xc4, &huffman);
+        jpeg_segment(&mut image, 0xc4, &huffman);
     }
-    segment(&mut image, 0xda, &[1, 1, 0, 0, 63, 0]);
+    jpeg_segment(&mut image, 0xda, &[1, 1, 0, 0, 63, 0]);
     image.extend([0x3f, 0xff, 0xd9]);
     image
+}
+
+fn jpeg_ac_fixture(hidden: &[u8]) -> Vec<u8> {
+    let width = ((hidden.len() + 1) * 8 * 8) as u16;
+    let mut image = vec![0xff, 0xd8];
+    let mut quantization = [1; 65];
+    quantization[0] = 0;
+    jpeg_segment(&mut image, 0xdb, &quantization);
+    let [hi, lo] = width.to_be_bytes();
+    jpeg_segment(&mut image, 0xc0, &[8, 0, 8, hi, lo, 1, 1, 0x11, 0]);
+    let mut dc_table = [0; 18];
+    dc_table[1] = 1;
+    jpeg_segment(&mut image, 0xc4, &dc_table);
+    let mut ac_table = [0; 20];
+    ac_table[0] = 0x10;
+    ac_table[1..4].fill(1);
+    ac_table[17..20].copy_from_slice(&[0, 1, 2]); // EOB, amplitude sizes 1 and 2.
+    jpeg_segment(&mut image, 0xc4, &ac_table);
+    jpeg_segment(&mut image, 0xda, &[1, 1, 0, 0, 63, 0]);
+    let mut entropy = Vec::new();
+    for &byte in hidden.iter().chain(&[0]) {
+        for bit in (0..8).rev() {
+            // Each block starts with DC=0, carries one nonzero AC coefficient, then EOB.
+            let block: &[u8] = if byte & (1 << bit) == 0 {
+                b"0110100"
+            } else {
+                b"01010"
+            };
+            entropy.extend_from_slice(block);
+        }
+    }
+    entropy.resize(entropy.len().next_multiple_of(8), b'1');
+    for bits in entropy.as_chunks::<8>().0 {
+        let byte = bits
+            .iter()
+            .fold(0u8, |byte, bit| (byte << 1) | (bit - b'0'));
+        image.push(byte);
+        if byte == 0xff {
+            image.push(0);
+        }
+    }
+    image.extend([0xff, 0xd9]);
+    image
+}
+
+fn png(width: u32, height: u32, idat: &[u8]) -> Vec<u8> {
+    let mut image = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut header = Vec::new();
+    header.extend(width.to_be_bytes());
+    header.extend(height.to_be_bytes());
+    header.extend([8, 2, 0, 0, 0]);
+    png_chunk(&mut image, b"IHDR", &header);
+    png_chunk(&mut image, b"IDAT", idat);
+    png_chunk(&mut image, b"IEND", &[]);
+    image
+}
+
+fn png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], bytes: &[u8]) {
+    out.extend((bytes.len() as u32).to_be_bytes());
+    let start = out.len();
+    out.extend(kind);
+    out.extend(bytes);
+    out.extend(crc32fast::hash(&out[start..]).to_be_bytes());
+}
+
+fn lsb_png(hidden: &[u8]) -> Vec<u8> {
+    lsb_png_after(0, hidden)
+}
+
+fn lsb_png_after(skip: usize, hidden: &[u8]) -> Vec<u8> {
+    const WIDTH: usize = 37;
+    let height = (skip + hidden.len() * 8 + 8).div_ceil(WIDTH);
+    let mut pixels = vec![0; height * (1 + WIDTH * 3)];
+    let mut hidden_bits = std::iter::repeat_n(0, skip).chain(
+        hidden
+            .iter()
+            .flat_map(|byte| (0..8).rev().map(move |bit| (byte >> bit) & 1)),
+    );
+    for row in pixels.as_chunks_mut::<{ 1 + WIDTH * 3 }>().0 {
+        for pixel in row[1..].as_chunks_mut::<3>().0 {
+            pixel.copy_from_slice(&[100 | hidden_bits.next().unwrap_or(0), 120, 140]);
+        }
+    }
+    png(WIDTH as u32, height as u32, &zlib(&pixels))
 }
 
 fn zlib(data: &[u8]) -> Vec<u8> {

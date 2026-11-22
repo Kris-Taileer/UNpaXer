@@ -1,10 +1,13 @@
+mod archive;
 mod codec;
 mod executable;
 mod hexdump;
+mod image;
 mod jpeg;
 mod nrv;
 mod report;
 mod scan;
+mod stego;
 mod tar;
 mod upx;
 mod upx_pe;
@@ -22,7 +25,8 @@ use codec::{Codec, Decoded, Output};
 use executable::{Kind, PackedPe};
 pub use executable::{PeDirectory, PeImage, PeSection};
 pub use report::{
-    Artifact, DecoderAttempt, Finding, JpegImage, PeComparison, Repair, Report, Span, Status,
+    Artifact, DecoderAttempt, Finding, ImageInfo, JpegImage, PeComparison, Repair, Report, Span,
+    Status, StegoInfo,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -149,6 +153,17 @@ pub fn run_with_options(
     limits: Limits,
     options: Options,
 ) -> io::Result<Report> {
+    run_with_stego(input_path, directory, limits, options, false)
+}
+
+/// Analyze a regular file and optionally inspect decoded image samples for hidden payloads.
+pub fn run_with_stego(
+    input_path: &Path,
+    directory: &Path,
+    limits: Limits,
+    options: Options,
+    stego_analysis: bool,
+) -> io::Result<Report> {
     if !fs::metadata(input_path)?.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -176,6 +191,7 @@ pub fn run_with_options(
             engine_version: env!("CARGO_PKG_VERSION"),
             limits,
             options,
+            stego_analysis,
             artifacts: vec![Artifact {
                 id: 0,
                 path: None,
@@ -260,7 +276,7 @@ impl Engine<'_> {
             self.extract_upx(id, input, size, exe.kind, marker, exe.upx_pe)?;
         }
         let mut covered = BTreeMap::new();
-        let mut found_root_zip = false;
+        let mut zip_ranges = BTreeMap::new();
         for end in candidates.zip.into_iter().rev() {
             if self.budget.check_time().is_err() {
                 self.note_limit(id, "time budget");
@@ -270,18 +286,31 @@ impl Engine<'_> {
                 continue;
             }
             if let Some((span, complete)) = self.extract_zip(id, input, size, end)? {
-                found_root_zip |= span.offset == 0;
+                cover(&mut zip_ranges, span);
                 if complete {
                     cover(&mut covered, span);
                 }
             }
         }
-        if !found_root_zip
-            && candidates.limited.is_none()
-            && &prefix == zip::LOCAL
-            && let Some(span) = self.recover_local_zip(id, input, size)?
-        {
-            cover(&mut covered, span);
+        for offset in candidates.zip_local {
+            if !contains(&zip_ranges, offset)
+                && let Some((span, verified)) = self.recover_local_zip(id, input, size, offset)?
+            {
+                cover(&mut zip_ranges, span);
+                if verified {
+                    cover(&mut covered, span);
+                }
+            }
+        }
+        for (seven, offsets) in [(true, candidates.seven), (false, candidates.rar)] {
+            for offset in offsets {
+                if !contains(&covered, offset)
+                    && let Some(span) =
+                        self.extract_native_archive(id, input, size, offset, seven)?
+                {
+                    cover(&mut covered, span);
+                }
+            }
         }
         for offset in candidates.wrp {
             if self.budget.check_time().is_err() {
@@ -350,13 +379,15 @@ impl Engine<'_> {
                 cover(&mut covered, span);
             }
         }
-        for offset in candidates.jpeg {
+        let mut images = candidates.images;
+        images.sort_unstable_by_key(|&(offset, _)| offset);
+        for (offset, kind) in images {
             if self.budget.check_time().is_err() {
                 self.note_limit(id, "time budget");
                 return Ok(());
             }
             if !contains(&covered, offset)
-                && let Some(span) = self.extract_jpeg(id, input, size, offset)?
+                && let Some(span) = self.extract_image(id, input, size, offset, kind)?
             {
                 cover(&mut covered, span);
             }
@@ -828,14 +859,15 @@ impl Engine<'_> {
         id: usize,
         input: &mut File,
         size: u64,
-    ) -> io::Result<Option<Span>> {
-        let mut finding = Finding::new(id, "zip", 0);
+        offset: u64,
+    ) -> io::Result<Option<(Span, bool)>> {
+        let mut finding = Finding::new(id, "zip", offset);
         finding.status = Status::Partial;
         finding.detail =
             Some("central directory unavailable; recovering consecutive local records".into());
         let container = self.report.findings.len();
         self.report.findings.push(finding);
-        let mut next = 0;
+        let mut next = offset;
         let mut verified = true;
         while size - next >= 4 {
             let mut signature = [0; 4];
@@ -844,17 +876,17 @@ impl Engine<'_> {
                 break;
             }
             let mut finding = Finding::new(id, "zip-entry", next);
-            finding.container_offset = Some(0);
+            finding.container_offset = Some(offset);
             let record = self
                 .budget
                 .check_time()
                 .and_then(|()| self.budget.charge_entry())
                 .and_then(|()| zip::Entry::recover_local(input, next, size));
-            let (entry, data) = match record {
+            let (entry, data, descriptor) = match record {
                 Ok(record) => record,
                 Err(error) => {
                     finding.failed(error)?;
-                    if next == 0 {
+                    if next == offset {
                         self.report.findings[container].status = finding.status;
                     }
                     self.report.findings.push(finding);
@@ -863,29 +895,157 @@ impl Engine<'_> {
                 }
             };
             finding.name = Some(entry.name.clone());
-            finding.span = Some(data);
             finding
                 .evidence
                 .push("member located using its ZIP local header");
-            if let Err(error) = entry.codec().and_then(|codec| {
+            let outcome = entry.codec().and_then(|codec| {
+                if let Some(zip64) = descriptor {
+                    let data = if matches!(codec, Codec::Stored) && entry.compressed == 0 {
+                        zip::locate_stored_descriptor(input, data, zip64, &mut self.budget)?
+                    } else {
+                        data
+                    };
+                    let decoded =
+                        self.decode(input, data, codec, (entry.size != 0).then_some(entry.size))?;
+                    if entry.crc != 0 && decoded.crc != entry.crc
+                        || entry.compressed != 0 && decoded.read != entry.compressed
+                        || entry.size != 0 && decoded.output.size != entry.size
+                    {
+                        return Err(invalid("ZIP stream disagrees with local metadata"));
+                    }
+                    let end = data.offset + decoded.read;
+                    next = zip::verify_descriptor(input, end, size, zip64, &decoded)?;
+                    finding.span = Some(Span {
+                        offset: data.offset,
+                        length: decoded.read,
+                    });
+                    finding
+                        .evidence
+                        .push("ZIP data descriptor CRC and sizes verified");
+                    finding.output = Some(self.store(id, decoded.output)?);
+                    return Ok(());
+                }
+                finding.span = Some(data);
                 self.decode_zip_entry(id, input, data, &entry, codec, &mut finding)
-            }) {
+            });
+            if let Err(error) = outcome {
                 finding.failed(error)?;
                 verified = false;
             }
-            let stop = finding.status == Status::Limited;
+            let stop = finding.status == Status::Limited
+                || (descriptor.is_some() && finding.status != Status::Complete);
             self.report.findings.push(finding);
-            next = data.offset + data.length;
+            if descriptor.is_none() {
+                next = data.offset + data.length;
+            }
             if stop {
                 break;
             }
         }
-        let span = (next > 0).then_some(Span {
-            offset: 0,
-            length: next,
+        let span = (next > offset).then_some(Span {
+            offset,
+            length: next - offset,
         });
         self.report.findings[container].span = span;
-        Ok(span.filter(|_| verified))
+        Ok(span.map(|span| (span, verified)))
+    }
+
+    fn extract_native_archive(
+        &mut self,
+        id: usize,
+        input: &mut File,
+        size: u64,
+        offset: u64,
+        seven: bool,
+    ) -> io::Result<Option<Span>> {
+        let mut finding = Finding::new(id, if seven { "7z" } else { "rar" }, offset);
+        let (kind, span) = match archive::probe(input, offset, size, seven, &mut self.budget) {
+            Ok(value) => value,
+            Err(error) => {
+                finding.failed(error)?;
+                self.report.findings.push(finding);
+                return Ok(None);
+            }
+        };
+        finding.format = kind.name();
+        finding.span = Some(span);
+        finding
+            .evidence
+            .push("archive header checksums and byte range verified");
+        let bytes = match archive::archive_bytes(input, span, &mut self.budget) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                finding.failed(error)?;
+                self.report.findings.push(finding);
+                return Ok(None);
+            }
+        };
+        let container = self.report.findings.len();
+        self.report.findings.push(finding);
+        let result = self.read_native_entries(id, kind, span, &bytes);
+        match result {
+            Ok(complete) => {
+                if !complete {
+                    self.report.findings[container].status = Status::Partial;
+                }
+                Ok(complete.then_some(span))
+            }
+            Err(error) => {
+                let had_output = self.report.findings[container + 1..]
+                    .iter()
+                    .any(|item| item.output.is_some());
+                self.report.findings[container].failed(error)?;
+                if had_output {
+                    self.report.findings[container].status = Status::Partial;
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    fn read_native_entries(
+        &mut self,
+        id: usize,
+        kind: archive::Kind,
+        span: Span,
+        bytes: &[u8],
+    ) -> Result<bool, Problem> {
+        let mut reader = archive::Reader::open(bytes, kind)?;
+        let mut complete = true;
+        loop {
+            self.budget.check_time()?;
+            let Some(entry) = reader.next()? else {
+                return Ok(complete);
+            };
+            self.budget.charge_entry()?;
+            let mut finding = Finding::new(id, kind.entry_name(), span.offset);
+            finding.container_offset = Some(span.offset);
+            finding.name = entry.name;
+            finding.detail = entry.warning;
+            let result = if entry.encrypted {
+                Err(Problem::Unsupported("encrypted archive entry".into()))
+            } else if entry.regular {
+                self.check_output_count().and_then(|()| {
+                    let decoded = codec::capture(self.directory, &mut self.budget, entry.size, |buffer| reader.read(buffer))?;
+                    finding.output = Some(self.store(id, decoded)?);
+                    finding.evidence.push("libarchive finished decoding the entry and checked available integrity data");
+                    Ok(())
+                })
+            } else {
+                finding.evidence.push("archive metadata entry");
+                Ok(())
+            };
+            if let Err(error) = result {
+                let stop = matches!(error, Problem::Limited(_));
+                finding.failed(error)?;
+                complete = false;
+                if stop {
+                    self.report.findings.push(finding);
+                    return Ok(false);
+                }
+            }
+            self.report.findings.push(finding);
+        }
     }
 
     fn extract_stream(
@@ -1011,31 +1171,55 @@ impl Engine<'_> {
         Ok(Some(archive.span))
     }
 
-    fn extract_jpeg(
+    fn extract_image(
         &mut self,
         id: usize,
         input: &mut File,
         size: u64,
         offset: u64,
+        kind: image::Kind,
     ) -> io::Result<Option<Span>> {
-        let mut finding = Finding::new(id, "jpeg", offset);
-        let outcome =
-            jpeg::probe(input, size, offset, &mut self.budget).and_then(|(span, image)| {
-                finding.span = Some(span);
-                finding.jpeg = Some(image);
-                finding
-                    .evidence
-                    .push("JPEG frame and scan headers, segment bounds and end marker checked");
-                if offset == 0 {
-                    return Ok(None);
-                }
-                let decoded = self.decode(input, span, Codec::Stored, Some(span.length))?;
-                if decoded.read != span.length {
-                    return Err(invalid("truncated JPEG during extraction"));
-                }
-                finding.output = Some(self.store_with_extension(id, decoded.output, "jpg")?);
-                Ok(Some(span))
-            });
+        if kind.damaged() {
+            return self.repair_image(id, input, size, offset, kind);
+        }
+        let mut finding = Finding::new(id, kind.name(), offset);
+        let image = match image::probe(input, size, offset, kind, &mut self.budget) {
+            Ok(Some(image)) => image,
+            Ok(None) => return Ok(None),
+            Err(error) => {
+                finding.failed(error)?;
+                self.report.findings.push(finding);
+                return Ok(None);
+            }
+        };
+        let span = image.span;
+        finding.format = image.kind.name();
+        finding.span = Some(span);
+        finding.image = Some(image.info);
+        finding.jpeg = image.jpeg;
+        finding.evidence.push(image.evidence);
+        if offset == 0 {
+            self.report.findings.push(finding);
+            self.extract_image_metadata(id, input, span, image.kind)?;
+            if self.report.stego_analysis
+                && matches!(
+                    image.kind,
+                    image::Kind::Jpeg | image::Kind::Png | image::Kind::Bmp
+                )
+            {
+                self.inspect_stego(id, input, span, image.kind)?;
+            }
+            return Ok(None);
+        }
+        let outcome = (|| {
+            let decoded = self.decode(input, span, Codec::Stored, Some(span.length))?;
+            if decoded.read != span.length {
+                return Err(invalid("truncated image during extraction"));
+            }
+            let output = self.store_with_extension(id, decoded.output, image.kind.extension())?;
+            finding.output = Some(output);
+            Ok(Some(span))
+        })();
         let span = match outcome {
             Ok(span) => span,
             Err(error) => {
@@ -1045,6 +1229,295 @@ impl Engine<'_> {
         };
         self.report.findings.push(finding);
         Ok(span)
+    }
+
+    fn inspect_stego(
+        &mut self,
+        id: usize,
+        input: &mut File,
+        span: Span,
+        kind: image::Kind,
+    ) -> io::Result<()> {
+        let result = (|| {
+            let bytes = archive::archive_bytes(input, span, &mut self.budget)?;
+            if kind == image::Kind::Png {
+                self.extract_idat_extras(id, span, &bytes)?;
+            }
+            let Some(carrier) = stego::read(kind, &bytes)? else {
+                return Ok(());
+            };
+            let mut emitted = std::collections::HashSet::new();
+            let mut hints = std::collections::HashSet::new();
+            stego::views(&carrier, |mut transform, view| {
+                stego::charge_view(&mut self.budget, view)?;
+                let candidates = stego::signatures(view);
+                for (offset, payload) in candidates {
+                    self.budget.charge_candidate()?;
+                    let candidate = &view[offset..];
+                    match self.validate_stego(candidate, payload) {
+                        Ok((length, extension)) => {
+                            let output = self.emit_bytes(id, &candidate[..length], extension)?;
+                            if emitted.insert(output) {
+                                transform.derived_offset = Some(offset);
+                                let mut finding = Finding::new(id, "stego-payload", span.offset);
+                                finding.span = Some(span);
+                                finding.name = Some(payload.name().into());
+                                finding.output = Some(output);
+                                finding.stego = Some(transform);
+                                finding
+                                    .evidence
+                                    .push("payload structure validated in derived sample bytes");
+                                self.report.findings.push(finding);
+                            }
+                        }
+                        Err(Problem::Invalid(_) | Problem::Unsupported(_))
+                            if offset == 0
+                                && !matches!(payload, stego::Payload::Zlib)
+                                && hints.len() < 8
+                                && hints.insert(payload.name().to_string()) =>
+                        {
+                            transform.derived_offset = Some(offset);
+                            let mut finding = self.stego_hint(id, span, transform);
+                            finding.name = Some(payload.name().into());
+                            finding.detail = Some(
+                                "signature in derived bytes without a validated payload".into(),
+                            );
+                            self.report.findings.push(finding);
+                        }
+                        Err(Problem::Invalid(_) | Problem::Unsupported(_)) => (),
+                        Err(Problem::Io(error)) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                if hints.len() < 8
+                    && let Some(text) = stego::text_hint(view)
+                    && hints.insert(text.clone())
+                {
+                    transform.derived_offset = Some(0);
+                    let mut finding = self.stego_hint(id, span, transform);
+                    finding.detail = Some(text);
+                    finding
+                        .evidence
+                        .push("printable text prefix in derived sample bytes");
+                    self.report.findings.push(finding);
+                }
+                Ok(())
+            })
+        })();
+        if let Err(error) = result {
+            let mut finding = Finding::new(id, "stego", span.offset);
+            finding.span = Some(span);
+            finding.failed(error)?;
+            self.report.findings.push(finding);
+        }
+        Ok(())
+    }
+
+    fn extract_idat_extras(&mut self, id: usize, span: Span, bytes: &[u8]) -> Result<(), Problem> {
+        for extra in image::metadata::idat_extras(bytes, &mut self.budget)? {
+            let mut finding = Finding::new(id, "png-idat-extra", span.offset);
+            finding.span = Some(span);
+            finding.name = Some(extra.name.into());
+            finding.output = Some(self.emit_bytes(id, &extra.bytes, "bin")?);
+            finding
+                .evidence
+                .push("IDAT chunk CRCs, zlib stream end and scanline lengths verified");
+            self.report.findings.push(finding);
+        }
+        Ok(())
+    }
+
+    fn stego_hint(&self, id: usize, span: Span, transform: StegoInfo) -> Finding {
+        let mut finding = Finding::new(id, "stego-hint", span.offset);
+        finding.span = Some(span);
+        finding.status = Status::Heuristic;
+        finding.stego = Some(transform);
+        finding
+    }
+
+    fn validate_stego(
+        &mut self,
+        bytes: &[u8],
+        payload: stego::Payload,
+    ) -> Result<(usize, &'static str), Problem> {
+        let mut temporary = tempfile::tempfile_in(self.directory)?;
+        temporary.write_all(bytes)?;
+        let length = bytes.len() as u64;
+        match payload {
+            stego::Payload::Image(kind) => {
+                let image = image::probe(&mut temporary, length, 0, kind, &mut self.budget)?
+                    .ok_or_else(|| invalid("derived bytes do not have an image brand"))?;
+                Ok((image.span.length as usize, image.kind.extension()))
+            }
+            stego::Payload::Archive { seven } => {
+                let (kind, span) =
+                    archive::probe(&mut temporary, 0, length, seven, &mut self.budget)?;
+                let mut reader = archive::Reader::open(&bytes[..span.length as usize], kind)?;
+                self.budget.check_time()?;
+                reader
+                    .next()?
+                    .ok_or_else(|| invalid("derived archive has no validated entry header"))?;
+                Ok((span.length as usize, if seven { "7z" } else { "rar" }))
+            }
+            stego::Payload::Zip => {
+                let finder = memchr::memmem::FinderRev::new(zip::END);
+                for end in finder.rfind_iter(bytes) {
+                    self.budget.charge_entry()?;
+                    match zip::Archive::probe(&mut temporary, length, end as u64, &mut self.budget)
+                    {
+                        Ok(archive) if archive.span.offset == 0 && !archive.entries.is_empty() => {
+                            for entry in &archive.entries {
+                                archive.member(&mut temporary, entry)?;
+                            }
+                            return Ok((archive.span.length as usize, "zip"));
+                        }
+                        Ok(_) | Err(Problem::Invalid(_) | Problem::Unsupported(_)) => continue,
+                        Err(Problem::Io(error)) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                            continue;
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                Err(invalid(
+                    "no ZIP directory could be validated in derived bytes",
+                ))
+            }
+            stego::Payload::Gzip | stego::Payload::Zlib => {
+                let (codec, extension) = if matches!(payload, stego::Payload::Gzip) {
+                    (
+                        Codec::Gzip {
+                            damaged_signature: None,
+                        },
+                        "gz",
+                    )
+                } else {
+                    (Codec::Zlib, "zlib")
+                };
+                let decoded =
+                    self.decode(&mut temporary, Span { offset: 0, length }, codec, None)?;
+                Ok((decoded.read as usize, extension))
+            }
+        }
+    }
+
+    fn extract_image_metadata(
+        &mut self,
+        id: usize,
+        input: &mut File,
+        image_span: Span,
+        kind: image::Kind,
+    ) -> io::Result<()> {
+        let parts = match image::metadata::parts(input, image_span, kind, &mut self.budget) {
+            Ok(parts) => parts,
+            Err(error) => {
+                let mut finding = Finding::new(id, "image-metadata", image_span.offset);
+                finding.failed(error)?;
+                self.report.findings.push(finding);
+                return Ok(());
+            }
+        };
+        for part in parts {
+            let mut finding = Finding::new(
+                id,
+                if part.thumbnail {
+                    "exif-thumbnail"
+                } else {
+                    "png-metadata"
+                },
+                part.span.offset,
+            );
+            finding.container_offset = Some(image_span.offset);
+            finding.name = Some(part.name.into());
+            finding.span = Some(part.span);
+            let result = (|| {
+                if part.thumbnail {
+                    let (span, jpeg) = jpeg::probe(
+                        input,
+                        part.span.offset + part.span.length,
+                        part.span.offset,
+                        &mut self.budget,
+                    )?;
+                    if span != part.span {
+                        return Err(invalid("EXIF thumbnail length differs from JPEG span"));
+                    }
+                    finding.jpeg = Some(jpeg);
+                }
+                let decoded = self.decode(input, part.span, part.codec, None)?;
+                if decoded.read != part.span.length {
+                    return Err(invalid(
+                        "image metadata stream does not cover the declared range",
+                    ));
+                }
+                finding.output =
+                    Some(self.store_with_extension(id, decoded.output, part.extension)?);
+                finding
+                    .evidence
+                    .push("image metadata range and payload structure checked");
+                Ok(())
+            })();
+            if let Err(error) = result {
+                finding.failed(error)?;
+            }
+            self.report.findings.push(finding);
+        }
+        Ok(())
+    }
+
+    fn repair_image(
+        &mut self,
+        id: usize,
+        input: &mut File,
+        size: u64,
+        offset: u64,
+        kind: image::Kind,
+    ) -> io::Result<Option<Span>> {
+        let mut finding = Finding::new(id, "image-signature-repair", offset);
+        let repaired = image::probe_repair(input, size, offset, kind, &mut self.budget);
+        let image::SignatureRepair { kind, span, magic } = match repaired {
+            Ok(result) => result,
+            Err(error) => {
+                finding.failed(error)?;
+                self.report.findings.push(finding);
+                return Ok(None);
+            }
+        };
+        finding.span = Some(span);
+        let result = (|| {
+            let mut bytes = archive::archive_bytes(input, span, &mut self.budget)?;
+            let repair = match kind {
+                image::Kind::Png => {
+                    repair::<8>(offset, bytes[..8].try_into().unwrap(), "89504e470d0a1a0a")
+                }
+                image::Kind::Jpeg => repair::<2>(offset, bytes[..2].try_into().unwrap(), "ffd8"),
+                _ => unreachable!(),
+            };
+            bytes[..magic.len()].copy_from_slice(magic);
+            finding.output = Some(self.emit_bytes(id, &bytes, kind.extension())?);
+            finding.repair = Some(repair);
+            finding
+                .evidence
+                .push("image header structure and end marker survived signature damage");
+            Ok(())
+        })();
+        if let Err(error) = result {
+            finding.failed(error)?;
+        }
+        let output = finding.output.map(|_| span);
+        self.report.findings.push(finding);
+        Ok(output)
+    }
+
+    fn emit_bytes(&mut self, id: usize, bytes: &[u8], extension: &str) -> Result<usize, Problem> {
+        self.check_output_count()?;
+        let mut reader = io::Cursor::new(bytes);
+        let output = codec::capture(
+            self.directory,
+            &mut self.budget,
+            Some(bytes.len() as u64),
+            |buffer| Ok(reader.read(buffer)?),
+        )?;
+        Ok(self.store_with_extension(id, output, extension)?)
     }
 
     fn decode(

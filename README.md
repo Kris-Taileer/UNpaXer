@@ -2,6 +2,8 @@
 
 A Rust CLI and library for finding, recovering, and recursively extracting layers of a local binary.
 
+Building requires a C compiler and the libarchive and libjpeg development libraries. The `7z` and `rar` executables are only used to generate optional test fixtures.
+
 ```sh
 cargo build --release --locked
 target/release/unpaxer sample.bin --output extracted
@@ -12,11 +14,27 @@ Pass a new output directory. Verified results are stored as numbered files. Memb
 
 The built-in scanner recognizes gzip, XZ, bzip2, Zstd, and LZ4 frames at the start of an artifact or inside another file. It exports concatenated frames individually and records each compressed byte range. It also recognizes zlib at the start of an artifact. At the start of an artifact, the gzip and XZ signatures can be inferred from the structure and integrity checks. XZ signature recovery requires a declared block integrity check. [XZ format](https://tukaani.org/xz/xz-file-format.txt) · [LZ4 frame format](https://github.com/lz4/lz4/blob/dev/doc/lz4_Frame_format.md)
 
-ZIP discovery reads the end record and central directory, including for embedded archives and single-volume ZIP64 with a fixed-size end record. Entries can use Stored, DEFLATE, bzip2, or Zstd. UNpaXer can infer damaged local ZIP signatures from matching metadata and the entry CRC. For a file starting with intact local records, it can also recover members using their declared sizes and CRC when the central directory is missing. The container is marked `partial` in that case. ZIP data descriptors without a central directory and encrypted entries require other recovery methods. [ZIP format](https://pkware.cachefly.net/webdocs/casestudies/APPNOTE.TXT)
+ZIP discovery reads the end record and central directory, including for embedded archives and single-volume ZIP64 with a fixed-size end record. Entries can use Stored, DEFLATE, bzip2, or Zstd. UNpaXer can infer damaged local ZIP signatures from matching metadata and the entry CRC. When the directory is missing, it recovers local records at any scanned offset using declared sizes or verified data descriptors. For unknown-length Stored entries, it tests descriptor signatures, the next local or central header, and end of input within the search budget. The container is marked `partial`. Encrypted ZIP entries are outside this coverage. [ZIP format](https://pkware.cachefly.net/webdocs/casestudies/APPNOTE.TXT)
+
+UNpaXer carves 7z, RAR4, and RAR5 archives at arbitrary scanned offsets using header checksums and declared boundaries. It passes the bounded span to the in-process libarchive decoder and exports regular entries as numbered files. The native archive input cap is 64 MiB. RAR recovery requires a readable end record. Multi-volume archives and encrypted entries are outside current coverage. [7z format](https://github.com/ip7z/7zip/blob/main/DOC/7zFormat.txt) · [RAR 5 format](https://www.rarlab.com/technote.htm)
 
 TAR support covers USTAR and basic GNU headers. It checks member header checksums, declared sizes, and both end records. TAR headers provide a checksum for metadata. Files carried in TAR have no checksum supplied by the archive. Members with unsupported types are recorded in the report. Extended headers such as PAX and sparse members are outside current coverage. [TAR format](https://www.gnu.org/software/tar/manual/html_node/Standard.html)
 
-UNpaXer recognizes JPEG frames and extracts additional JPEGs from the same file, including consecutive images. The report records each frame's dimensions, offset, and length. JPEGs carved at nonzero offsets are saved byte-for-byte as numbered `.jpg` files. The frame at offset zero is listed in the report and can be opened directly from the input file. JPEG validation checks the marker structure without decoding pixels. [JPEG specification](https://www.w3.org/Graphics/JPEG/itu-t81.pdf)
+UNpaXer recognizes **JPEG, PNG, GIF, WebP, BMP, TIFF, ICO, AVIF, and HEIF** by signatures and headers. The input filename can have any extension. The report records the offset, length, and dimensions when available. Images at nonzero offsets are copied byte-for-byte with a format-specific extension. An image at offset zero is listed in the report and remains in the source file.
+
+Validation checks format structure without rendering pixels. PNG includes chunk CRC checks. TIFF extraction covers classic TIFF and derives the extent from referenced directories and data ranges. AVIF and HEIF are identified by ISO BMFF image brands and checked using explicit box sizes and supported local item extents or sequence tracks. BigTIFF, external or indirect item extents, and ISO BMFF boxes with implicit lengths are currently outside this coverage. [JPEG specification](https://www.w3.org/Graphics/JPEG/itu-t81.pdf) · [PNG specification](https://www.w3.org/TR/png-3/) · [WebP specification](https://developers.google.com/speed/webp/docs/riff_container) · [AVIF specification](https://aomediacodec.github.io/av1-avif/)
+
+JPEG APP1 and PNG eXIf records can yield verified JPEG thumbnails through their EXIF offsets. PNG zTXt, iTXt, iCCP, and private ancillary chunks feed the recursive pipeline. Complete PNG chunks with valid CRCs and JPEG streams with surviving JFIF or Exif metadata can be used to infer damaged leading signatures at arbitrary scanned offsets. The report records the original and inferred bytes. The source file remains untouched.
+
+## Steganography
+
+```sh
+target/release/unpaxer --native-only --stego sample.jpg --output extracted
+```
+
+The optional mode tests the lowest bit planes of PNG and uncompressed BMP samples, including indexed samples, in row and column order with common channel groupings. For JPEG it reads the quantized AC coefficients through libjpeg and tests lower-bit and parity variants. For PNG it also joins IDAT chunks and checks for bytes after the zlib stream or decoded data beyond the declared scanlines.
+
+Sample views test both bit orders and initial bit alignment. Known JPEG, PNG, other image, ZIP, 7z, RAR, gzip, and zlib signatures are checked within the first 64 bytes of each derived view. The report includes the method, channels, ordering, bit plane, and derived offset. Only structurally validated payloads are exported. Printable text and unconfirmed signatures can be reported as `heuristic` without an artifact. The sample cap is four million pixels. PNG analysis covers the first frame. Keyed embedding, encrypted payloads, and arbitrary pixel permutations are outside this coverage.
 
 The report records a source artifact ID, offsets within that artifact, the inferred byte changes, checks performed, and the ID of each output. Identical artifacts share storage. Rejected, unsupported, and budget-limited candidates are visible in the report. A successful CLI exit means the report was written. Check finding statuses for the result of each extraction.
 
@@ -62,4 +80,4 @@ python3 bench/corpus.py --runs 5 --json-out target/corpus.json
 python3 bench/corpus.py --compare /path/to/older/unpaxer --runs 5
 ```
 
-The corpus creates local fixtures with known payloads and checks the hashes of the files written to disk. It checks nested extraction, damaged headers, and negative examples. `zstd` and `lz4` on PATH generate extra fixtures. Both versions run against the same cases in `--native-only` mode. The timings include CLI startup and report writing. Peak RSS, where available, is based on `wait4` process accounting and can include the memory footprint before `exec`. These cases measure regression coverage on the included inputs.
+The corpus creates local fixtures with known payloads and checks the hashes of the files written to disk. It checks nested extraction, damaged headers, and negative examples. `zstd`, `lz4`, `7z`, `rar`, and ImageMagick's `magick` on PATH generate extra fixtures. The image cases include format-independent filenames, signatures at scan block boundaries, truncated images, and mixed concatenated formats. Both versions run against the same cases in `--native-only` mode. The timings include CLI startup and report writing. Peak RSS, where available, is based on `wait4` process accounting and can include the memory footprint before `exec`. These cases measure regression coverage on the included inputs.

@@ -140,6 +140,41 @@ struct Sink {
     expected_size: Option<u64>,
 }
 
+pub(crate) fn capture(
+    directory: &Path,
+    budget: &mut Budget,
+    expected_size: Option<u64>,
+    mut read: impl FnMut(&mut [u8]) -> Result<usize, Problem>,
+) -> Result<Output, Problem> {
+    if expected_size.is_some_and(|size| size > budget.output_left) {
+        return Err(Problem::Limited("decompressed byte budget"));
+    }
+    let mut sink = Sink {
+        file: NamedTempFile::new_in(directory)?,
+        size: 0,
+        hash: Sha256::new(),
+        crc: Hasher::new(),
+        expected_size,
+    };
+    let mut buffer = [0; BLOCK];
+    loop {
+        budget.check_time()?;
+        let count = read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        sink.append(&buffer[..count], budget)?;
+    }
+    if expected_size.is_some_and(|size| size != sink.size) {
+        return Err(invalid("decoded size differs from archive entry size"));
+    }
+    Ok(Output {
+        file: sink.file,
+        size: sink.size,
+        sha256: format!("{:x}", sink.hash.finalize()),
+    })
+}
+
 impl Sink {
     fn append(&mut self, data: &[u8], budget: &mut Budget) -> Result<(), Problem> {
         if data.len() as u64 > budget.output_left {

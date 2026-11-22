@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import shutil
 import statistics
+import struct
 import subprocess
 import sys
 import tarfile
@@ -113,6 +114,78 @@ def corpus():
             cases.append(Case(f"truncated-{tool}", encoded[:-5], ()))
         else:
             print(f"Skipping optional {tool} fixture generator", file=sys.stderr)
+    return cases + image_cases() + native_archive_cases()
+
+
+def native_archive_cases():
+    payload = b"Known content inside a locally generated archive.\n" * 19
+    name = b"sample.txt"
+    prefix = b"\x88" * 65534
+
+    def rar4_record(kind, flags, data):
+        header = struct.pack("<BHH", kind, flags, 7 + len(data)) + data
+        return struct.pack("<H", zlib.crc32(header) & 0xffff) + header
+
+    file_header = struct.pack(
+        "<IIBIIBBHI", len(payload), len(payload), 3, zlib.crc32(payload),
+        0, 20, 0x30, len(name), 0o100644,
+    ) + name
+    archives = {
+        "rar4": b"Rar!\x1a\x07\x00" + rar4_record(0x73, 0, b"\x00" * 6)
+        + rar4_record(0x74, 0x8000, file_header) + payload + rar4_record(0x7b, 0, b""),
+    }
+    with tempfile.TemporaryDirectory(prefix="unpaxer-native-archives-") as workspace:
+        parent = Path(workspace)
+        filename_in_archive = "вложение.txt"
+        (parent / filename_in_archive).write_bytes(payload)
+        for kind, tool, flags, extension in [
+            ("7z", "7z", ["a", "-bd", "-bso0", "-mtm=off", "-mtc=off", "-mta=off"], "7z"),
+            ("rar5", "rar", ["a", "-idq", "-ep"], "rar"),
+        ]:
+            if binary := shutil.which(tool):
+                filename = f"fixture.{extension}"
+                subprocess.run([binary, *flags, filename, filename_in_archive], cwd=parent,
+                               check=True, capture_output=True, timeout=30)
+                archives[kind] = (parent / filename).read_bytes()
+            else:
+                print(f"Skipping optional {kind} fixture generator", file=sys.stderr)
+    cases = []
+    for kind, archive in archives.items():
+        cases.append(Case(f"embedded-{kind}", prefix + archive + b"suffix", (payload,)))
+        crc = 7 if kind == "rar4" else 8
+        damaged = archive[:crc] + bytes([archive[crc] ^ 1]) + archive[crc + 1:]
+        cases.append(Case(f"corrupt-{kind}-header", prefix + damaged, ()))
+    return cases
+
+
+def image_cases():
+    magick = shutil.which("magick")
+    if not magick:
+        print("Skipping optional ImageMagick fixture generator", file=sys.stderr)
+        return []
+    cases = []
+    generated = {}
+    prefix = b"\xcd" * (65536 - 2)
+    with tempfile.TemporaryDirectory(prefix="unpaxer-images-") as workspace:
+        for kind in ("jpeg", "png", "gif", "webp", "bmp", "tiff", "ico", "avif", "heif"):
+            fixture = Path(workspace) / f"fixture.{kind}"
+            result = subprocess.run(
+                [magick, "-size", "32x24", "gradient:orange-purple", "-strip", fixture],
+                capture_output=True, timeout=30,
+            )
+            if result.returncode:
+                print(f"Skipping optional {kind} fixture: encoder unavailable", file=sys.stderr)
+                continue
+            image = fixture.read_bytes()
+            generated[kind] = image
+            cases.append(Case(f"embedded-{kind}", prefix + image + b"suffix", (image,)))
+            cases.append(Case(f"truncated-{kind}", prefix + image[:len(image) // 2], ()))
+    if all(kind in generated for kind in ("jpeg", "png", "gif", "webp")):
+        images = tuple(generated[kind] for kind in ("png", "jpeg", "gif", "webp"))
+        cases.append(Case("mixed-image-trailers", b"".join(images), images[1:]))
+    if png := generated.get("png"):
+        cases.append(Case("corrupt-png-crc", prefix + png[:-1] + bytes([png[-1] ^ 1]), ()))
+    cases.append(Case("non-image-ftyp", b"\x00\x00\x00\x14ftypisom\x00\x00\x00\x00isom", ()))
     return cases
 
 
@@ -217,7 +290,7 @@ def main():
                 if not row["passed"]:
                     print(f"  {row['case']} missed {len(row['missing'])}, unexpected {len(row['unexpected'])}")
     if args.json_out:
-        args.json_out.write_text(json.dumps({"corpus_version": 2, **outputs}, indent=2) + "\n")
+        args.json_out.write_text(json.dumps({"corpus_version": 4, **outputs}, indent=2) + "\n")
     return int(outputs["current"]["passed"] != outputs["current"]["case_count"])
 
 

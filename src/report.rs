@@ -14,6 +14,7 @@ pub enum Status {
     Rejected,
     Unsupported,
     Limited,
+    Heuristic,
 }
 
 #[derive(Debug, Serialize)]
@@ -49,6 +50,58 @@ pub struct JpegImage {
 }
 
 #[derive(Debug, Serialize)]
+pub struct ImageInfo {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+}
+
+#[derive(Debug, Serialize, Clone, Copy)]
+pub struct StegoInfo {
+    pub method: &'static str,
+    pub channels: &'static str,
+    pub order: &'static str,
+    pub bit_plane: u8,
+    pub bits_per_sample: u8,
+    pub lsb_first: bool,
+    pub skip_bits: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub derived_offset: Option<usize>,
+}
+
+impl StegoInfo {
+    pub(crate) fn new(
+        method: &'static str,
+        channels: &'static str,
+        order: &'static str,
+        bit_plane: u8,
+        bits_per_sample: u8,
+        lsb_first: bool,
+    ) -> Self {
+        Self {
+            method,
+            channels,
+            order,
+            bit_plane,
+            bits_per_sample,
+            lsb_first,
+            skip_bits: 0,
+            derived_offset: None,
+        }
+    }
+}
+
+impl ImageInfo {
+    pub(crate) fn new(dimensions: Option<(u32, u32)>) -> Self {
+        Self {
+            width: dimensions.map(|(width, _)| width),
+            height: dimensions.map(|(_, height)| height),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
 pub struct Finding {
     pub source: usize,
     pub format: &'static str,
@@ -76,6 +129,10 @@ pub struct Finding {
     pub wrp: Option<crate::WrpMetadata>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub jpeg: Option<JpegImage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image: Option<ImageInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stego: Option<StegoInfo>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub decoder_attempts: Vec<DecoderAttempt>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -102,6 +159,8 @@ impl Finding {
             pe_fixups: None,
             wrp: None,
             jpeg: None,
+            image: None,
+            stego: None,
             decoder_attempts: Vec::new(),
             evidence: Vec::new(),
             detail: None,
@@ -115,6 +174,8 @@ pub struct Report {
     pub engine_version: &'static str,
     pub limits: crate::Limits,
     pub options: crate::Options,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub stego_analysis: bool,
     pub artifacts: Vec<Artifact>,
     pub findings: Vec<Finding>,
     pub scanned_bytes: u64,

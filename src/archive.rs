@@ -1,0 +1,451 @@
+use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
+use std::fs::File;
+
+use std::ptr::{self, NonNull};
+
+use crate::{Budget, Problem, Span, invalid, le16, le32, read_at};
+
+pub(crate) const SEVEN: &[u8] = b"7z\xbc\xaf\x27\x1c";
+pub(crate) const RAR: &[u8] = b"Rar!\x1a\x07";
+pub(crate) const MAX_INPUT: u64 = 64 * 1024 * 1024;
+
+#[derive(Clone, Copy)]
+pub(crate) enum Kind {
+    Seven,
+    Rar4,
+    Rar5,
+}
+
+impl Kind {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Seven => "7z",
+            Self::Rar4 => "rar4",
+            Self::Rar5 => "rar5",
+        }
+    }
+
+    pub(crate) fn entry_name(self) -> &'static str {
+        match self {
+            Self::Seven => "7z-entry",
+            Self::Rar4 => "rar4-entry",
+            Self::Rar5 => "rar5-entry",
+        }
+    }
+}
+
+pub(crate) fn probe(
+    file: &mut File,
+    start: u64,
+    end: u64,
+    seven: bool,
+    budget: &mut Budget,
+) -> Result<(Kind, Span), Problem> {
+    let mut source = Source {
+        file,
+        start,
+        length: end - start,
+        budget,
+    };
+    let (kind, length) = if seven {
+        (Kind::Seven, seven_span(&mut source)?)
+    } else {
+        let magic = source.read::<7>(0)?;
+        match magic[6] {
+            0 => (Kind::Rar4, rar4_span(&mut source)?),
+            1 if source.read::<1>(7)? == [0] => (Kind::Rar5, rar5_span(&mut source)?),
+            _ => return Err(invalid("invalid RAR archive signature")),
+        }
+    };
+    Ok((
+        kind,
+        Span {
+            offset: start,
+            length,
+        },
+    ))
+}
+
+struct Source<'a> {
+    file: &'a mut File,
+    start: u64,
+    length: u64,
+    budget: &'a mut Budget,
+}
+
+impl Source<'_> {
+    fn read<const N: usize>(&mut self, pos: u64) -> Result<[u8; N], Problem> {
+        let mut data = [0; N];
+        self.fill(pos, &mut data)?;
+        Ok(data)
+    }
+
+    fn end(&self, pos: u64, n: u64) -> Result<u64, Problem> {
+        pos.checked_add(n)
+            .filter(|&end| end <= self.length)
+            .ok_or_else(|| invalid("archive range extends beyond input"))
+    }
+
+    fn fill(&mut self, pos: u64, bytes: &mut [u8]) -> Result<(), Problem> {
+        self.budget.check_time()?;
+        self.end(pos, bytes.len() as u64)?;
+        self.budget.decoder_left = self
+            .budget
+            .decoder_left
+            .checked_sub(bytes.len() as u64)
+            .ok_or(Problem::Limited("decoder input byte budget"))?;
+        read_at(self.file, self.start + pos, bytes)?;
+        Ok(())
+    }
+
+    fn crc(&mut self, start: u64, end: u64) -> Result<u32, Problem> {
+        let mut crc = crc32fast::Hasher::new();
+        let mut bytes = [0; 8192];
+        let mut pos = start;
+        while pos < end {
+            let size = (end - pos).min(bytes.len() as u64) as usize;
+            self.fill(pos, &mut bytes[..size])?;
+            crc.update(&bytes[..size]);
+            pos += size as u64;
+        }
+        Ok(crc.finalize())
+    }
+}
+
+fn seven_span(source: &mut Source<'_>) -> Result<u64, Problem> {
+    let header = source.read::<32>(0)?;
+    if &header[..6] != SEVEN || header[6] != 0 || crc32fast::hash(&header[12..]) != le32(&header, 8)
+    {
+        return Err(invalid("invalid 7z start header or CRC"));
+    }
+    let begin = source.end(32, u64::from_le_bytes(header[12..20].try_into().unwrap()))?;
+    let end = source.end(
+        begin,
+        u64::from_le_bytes(header[20..28].try_into().unwrap()),
+    )?;
+    if end > MAX_INPUT {
+        return Err(Problem::Limited("native archive input size"));
+    }
+    if source.crc(begin, end)? != le32(&header, 28) {
+        return Err(invalid("7z next-header CRC mismatch"));
+    }
+    Ok(end)
+}
+
+fn rar4_span(source: &mut Source<'_>) -> Result<u64, Problem> {
+    let mut next = 7;
+    loop {
+        source.budget.check_time()?;
+        let header = source.read::<7>(next)?;
+        let code = header[2];
+        let flags = le16(&header, 3);
+        let size = u64::from(le16(&header, 5));
+        if size < 7 || (next == 7 && code != 0x73) {
+            return Err(invalid("invalid RAR4 block header"));
+        }
+        let end = source.end(next, size)?;
+        if source.crc(next + 2, end)? as u16 != le16(&header, 0) {
+            return Err(invalid("RAR4 block header CRC mismatch"));
+        }
+        if code == 0x73 && flags & 0x81 != 0 || code == 0x7b && flags & 1 != 0 {
+            return Err(Problem::Unsupported(
+                "RAR4 multi-volume archive or encrypted headers".into(),
+            ));
+        }
+        if code == 0x7b {
+            return Ok(end);
+        }
+        let mut data = 0;
+        if flags & 0x8000 != 0 {
+            if size < 11 {
+                return Err(invalid("short RAR4 data block"));
+            }
+            data = u64::from(u32::from_le_bytes(source.read::<4>(next + 7)?));
+            if code == 0x74 && flags & 0x0100 != 0 {
+                if size < 40 {
+                    return Err(invalid("short RAR4 large file header"));
+                }
+                data |= u64::from(u32::from_le_bytes(source.read::<4>(next + 32)?)) << 32;
+            }
+        }
+        next = source.end(end, data)?;
+        if next > MAX_INPUT {
+            return Err(Problem::Limited("native archive input size"));
+        }
+    }
+}
+
+fn rar5_span(source: &mut Source<'_>) -> Result<u64, Problem> {
+    let mut next = 8;
+    loop {
+        source.budget.check_time()?;
+        let crc = u32::from_le_bytes(source.read::<4>(next)?);
+        let mut body = next + 4;
+        let header_size = vint(source, &mut body, source.length)?;
+        if !(2..=2 * 1024 * 1024).contains(&header_size) {
+            return Err(invalid("invalid RAR5 header size"));
+        }
+        let end = source.end(body, header_size)?;
+        if source.crc(next + 4, end)? != crc {
+            return Err(invalid("RAR5 block header CRC mismatch"));
+        }
+        let code = vint(source, &mut body, end)?;
+        let flags = vint(source, &mut body, end)?;
+        let extra = if flags & 1 != 0 {
+            vint(source, &mut body, end)?
+        } else {
+            0
+        };
+        let data = if flags & 2 != 0 {
+            vint(source, &mut body, end)?
+        } else {
+            0
+        };
+        if extra > end - body || (next == 8 && !matches!(code, 1 | 4)) {
+            return Err(invalid("invalid RAR5 block layout"));
+        }
+        if code == 4 || flags & 0x18 != 0 {
+            return Err(Problem::Unsupported(
+                "RAR5 multi-volume archive or encrypted headers".into(),
+            ));
+        }
+        if matches!(code, 1 | 5) && vint(source, &mut body, end - extra)? & 1 != 0 {
+            return Err(Problem::Unsupported("multi-volume RAR5 archive".into()));
+        }
+        if code == 5 {
+            return Ok(end);
+        }
+        next = source.end(end, data)?;
+        if next > MAX_INPUT {
+            return Err(Problem::Limited("native archive input size"));
+        }
+    }
+}
+
+fn vint(source: &mut Source<'_>, pos: &mut u64, limit: u64) -> Result<u64, Problem> {
+    let mut result = 0;
+    for shift in (0..=63).step_by(7) {
+        if *pos >= limit {
+            break;
+        }
+        let [byte] = source.read::<1>(*pos)?;
+        *pos += 1;
+        if shift == 63 && byte > 1 {
+            break;
+        }
+        result |= u64::from(byte & 127) << shift;
+        if byte & 128 == 0 {
+            return Ok(result);
+        }
+    }
+    Err(invalid("invalid RAR5 variable integer"))
+}
+
+#[repr(C)]
+struct Handle {
+    opaque: [u8; 0],
+}
+
+#[repr(C)]
+struct RawEntry {
+    opaque: [u8; 0],
+}
+
+#[link(name = "archive")]
+unsafe extern "C" {
+    fn archive_read_new() -> *mut Handle;
+    fn archive_read_free(handle: *mut Handle) -> c_int;
+    fn archive_read_support_format_7zip(handle: *mut Handle) -> c_int;
+    fn archive_read_support_format_rar(handle: *mut Handle) -> c_int;
+    fn archive_read_support_format_rar5(handle: *mut Handle) -> c_int;
+    fn archive_read_open_memory(handle: *mut Handle, data: *const c_void, size: usize) -> c_int;
+    fn archive_read_next_header(handle: *mut Handle, entry: *mut *mut RawEntry) -> c_int;
+    fn archive_read_data(handle: *mut Handle, dest: *mut c_void, len: usize) -> isize;
+    fn archive_error_string(handle: *mut Handle) -> *const c_char;
+    fn archive_entry_pathname(entry: *mut RawEntry) -> *const c_char;
+    fn archive_entry_pathname_utf8(entry: *mut RawEntry) -> *const c_char;
+    fn archive_entry_filetype(entry: *mut RawEntry) -> c_uint;
+    fn archive_entry_is_encrypted(entry: *mut RawEntry) -> c_int;
+    fn archive_entry_size(entry: *mut RawEntry) -> i64;
+    fn archive_entry_size_is_set(entry: *mut RawEntry) -> c_int;
+    fn archive_entry_symlink(entry: *mut RawEntry) -> *const c_char;
+    fn archive_entry_hardlink(entry: *mut RawEntry) -> *const c_char;
+}
+
+pub(crate) struct Reader<'a> {
+    handle: NonNull<Handle>,
+    // libarchive's memory source borrows the buffer until the handle is freed.
+    _bytes: &'a [u8],
+}
+
+pub(crate) struct Entry {
+    pub name: Option<String>,
+    pub regular: bool,
+    pub encrypted: bool,
+    pub size: Option<u64>,
+    pub warning: Option<String>,
+}
+
+impl<'a> Reader<'a> {
+    pub(crate) fn open(bytes: &'a [u8], kind: Kind) -> Result<Self, Problem> {
+        let handle = NonNull::new(unsafe { archive_read_new() })
+            .ok_or(Problem::Limited("native archive decoder allocation"))?;
+        let reader = Self {
+            handle,
+            _bytes: bytes,
+        };
+        let handle = reader.handle.as_ptr();
+        let selection = unsafe {
+            match kind {
+                Kind::Seven => archive_read_support_format_7zip(handle),
+                Kind::Rar4 => archive_read_support_format_rar(handle),
+                Kind::Rar5 => archive_read_support_format_rar5(handle),
+            }
+        };
+        if selection != 0 {
+            return Err(Problem::Unsupported(format!(
+                "libarchive backend for {}",
+                kind.name()
+            )));
+        }
+        if with_utf8_locale(|| unsafe {
+            archive_read_open_memory(handle, bytes.as_ptr().cast(), bytes.len())
+        }) != 0
+        {
+            return Err(reader.error());
+        }
+        Ok(reader)
+    }
+
+    pub(crate) fn next(&mut self) -> Result<Option<Entry>, Problem> {
+        with_utf8_locale(|| self.next_entry())
+    }
+
+    fn next_entry(&mut self) -> Result<Option<Entry>, Problem> {
+        let mut entry = ptr::null_mut();
+        let status = unsafe { archive_read_next_header(self.handle.as_ptr(), &mut entry) };
+        if status == 1 {
+            return Ok(None);
+        }
+        let warning = if status == -20 && !entry.is_null() {
+            match self.error() {
+                Problem::Invalid(detail) if detail.starts_with("Pathname cannot be converted") => {
+                    Some(detail)
+                }
+                error => return Err(error),
+            }
+        } else if status != 0 || entry.is_null() {
+            return Err(self.error());
+        } else {
+            None
+        };
+        Ok(Some(unsafe {
+            let mut name = archive_entry_pathname_utf8(entry);
+            if name.is_null() {
+                name = archive_entry_pathname(entry);
+            }
+            Entry {
+                name: (!name.is_null())
+                    .then(|| CStr::from_ptr(name).to_string_lossy().into_owned()),
+                regular: archive_entry_filetype(entry) == 0o100000
+                    && archive_entry_symlink(entry).is_null()
+                    && archive_entry_hardlink(entry).is_null(),
+                encrypted: archive_entry_is_encrypted(entry) > 0,
+                size: (archive_entry_size_is_set(entry) != 0)
+                    .then(|| u64::try_from(archive_entry_size(entry)).ok())
+                    .flatten(),
+                warning,
+            }
+        }))
+    }
+
+    pub(crate) fn read(&mut self, dest: &mut [u8]) -> Result<usize, Problem> {
+        let size = unsafe {
+            archive_read_data(self.handle.as_ptr(), dest.as_mut_ptr().cast(), dest.len())
+        };
+        usize::try_from(size).map_err(|_| self.error())
+    }
+
+    fn error(&self) -> Problem {
+        let message = unsafe { archive_error_string(self.handle.as_ptr()) };
+        if message.is_null() {
+            return invalid("native archive decoder rejected input");
+        }
+        let detail = unsafe { CStr::from_ptr(message) }
+            .to_string_lossy()
+            .into_owned();
+        let reason = detail.to_ascii_lowercase();
+        if reason.contains("encrypt")
+            || reason.contains("passphrase")
+            || reason.contains("unsupported")
+        {
+            Problem::Unsupported(detail)
+        } else {
+            invalid(detail)
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn with_utf8_locale<T>(read: impl FnOnce() -> T) -> T {
+    struct Locale {
+        current: libc::locale_t,
+        previous: libc::locale_t,
+    }
+    impl Drop for Locale {
+        fn drop(&mut self) {
+            // Restore the calling thread's locale before freeing the temporary one.
+            unsafe {
+                libc::uselocale(self.previous);
+                libc::freelocale(self.current);
+            }
+        }
+    }
+
+    let current =
+        unsafe { libc::newlocale(libc::LC_CTYPE_MASK, c"C.UTF-8".as_ptr(), ptr::null_mut()) };
+    if current.is_null() {
+        return read();
+    }
+    let previous = unsafe { libc::uselocale(current) };
+    if previous.is_null() {
+        unsafe { libc::freelocale(current) };
+        return read();
+    }
+    let _locale = Locale { current, previous };
+    read()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn with_utf8_locale<T>(read: impl FnOnce() -> T) -> T {
+    read()
+}
+
+impl Drop for Reader<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            archive_read_free(self.handle.as_ptr());
+        }
+    }
+}
+
+pub(crate) fn archive_bytes(
+    file: &mut File,
+    span: Span,
+    budget: &mut Budget,
+) -> Result<Vec<u8>, Problem> {
+    if span.length > MAX_INPUT {
+        return Err(Problem::Limited("native archive input size"));
+    }
+    let mut bytes = vec![0; span.length as usize];
+    let mut source = Source {
+        file,
+        start: span.offset,
+        length: span.length,
+        budget,
+    };
+    for (index, chunk) in bytes.chunks_mut(64 * 1024).enumerate() {
+        source.fill(index as u64 * 64 * 1024, chunk)?;
+    }
+    Ok(bytes)
+}
