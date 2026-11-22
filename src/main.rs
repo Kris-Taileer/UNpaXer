@@ -47,7 +47,7 @@ struct Args {
     #[arg(long, default_value_t = Limits::default().max_outputs)]
     max_outputs: usize,
 
-    /// Combined candidate and ZIP entry count limits, each bounded by this value
+    /// Combined extraction candidate and archive entry limits, each bounded by this value
     #[arg(long, default_value_t = Limits::default().max_candidates)]
     max_candidates: usize,
 

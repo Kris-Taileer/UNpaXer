@@ -133,11 +133,41 @@ impl Finding {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum ContainerCandidate {
-    ZipEnd,
-    Tar,
-    ZipLocal,
+struct ExtractionJob {
+    candidate: scan::Candidate,
+    zip: Option<zip::Header>,
+}
+
+impl ExtractionJob {
+    fn start(&self) -> u64 {
+        self.zip
+            .map_or(self.candidate.offset, |header| header.start)
+    }
+}
+
+#[derive(Default)]
+struct Coverage {
+    data: BTreeMap<u64, u64>,
+    zip_headers: std::collections::HashSet<u64>,
+    tar_headers: std::collections::HashSet<u64>,
+}
+
+impl Coverage {
+    fn covers(&self, start: u64, last: u64) -> bool {
+        self.data
+            .range(..=start)
+            .next_back()
+            .is_some_and(|(_, &end)| last < end)
+    }
+
+    fn retain_output(&mut self, finding: &Finding) {
+        if finding.output.is_some()
+            && let Some(span) = finding.span
+            && span.length != 0
+        {
+            cover(&mut self.data, span);
+        }
+    }
 }
 
 struct Engine<'a> {
@@ -282,88 +312,11 @@ impl Engine<'_> {
         {
             self.extract_upx(id, input, size, exe.kind, marker, exe.upx_pe)?;
         }
-        let mut covered = BTreeMap::new();
-        self.extract_containers(id, input, size, &candidates, &mut covered)?;
-        for (seven, offsets) in [(true, candidates.seven), (false, candidates.rar)] {
-            for offset in offsets {
-                if !contains(&covered, offset)
-                    && let Some(span) =
-                        self.extract_native_archive(id, input, size, offset, seven)?
-                {
-                    cover(&mut covered, span);
-                }
-            }
-        }
-        for offset in candidates.wrp {
-            if self.budget.check_time().is_err() {
-                self.note_limit(id, "time budget");
-                return Ok(());
-            }
-            if !contains(&covered, offset)
-                && let Some(span) = self.extract_wrp(id, input, size, offset, false)?
-            {
-                cover(&mut covered, span);
-            }
-        }
-        let mut streams = Vec::new();
-        for (codec, offsets) in [
-            (
-                Codec::Gzip {
-                    damaged_signature: None,
-                },
-                candidates.gzip,
-            ),
-            (
-                Codec::Xz {
-                    damaged_signature: None,
-                },
-                candidates.xz,
-            ),
-            (Codec::Bzip2, candidates.bzip2),
-            (Codec::Zstd, candidates.zstd),
-            (Codec::Lz4, candidates.lz4),
-        ] {
-            streams.extend(offsets.into_iter().map(|offset| (offset, codec)));
-        }
-        streams.sort_unstable_by_key(|&(offset, _)| offset);
-        for (offset, codec) in streams {
-            if self.budget.check_time().is_err() {
-                self.note_limit(id, "time budget");
-                return Ok(());
-            }
-            if contains(&covered, offset) {
-                continue;
-            }
-            if let Some(span) = self.extract_stream(id, input, size, offset, codec)? {
-                cover(&mut covered, span);
-            }
-        }
-        for offset in candidates.hexdump {
-            if self.budget.check_time().is_err() {
-                self.note_limit(id, "time budget");
-                return Ok(());
-            }
-            if !contains(&covered, offset)
-                && let Some(span) = self.extract_hexdump(id, input, size, offset)?
-            {
-                cover(&mut covered, span);
-            }
-        }
-        let mut images = candidates.images;
-        images.sort_unstable_by_key(|&(offset, _)| offset);
-        for (offset, kind) in images {
-            if self.budget.check_time().is_err() {
-                self.note_limit(id, "time budget");
-                return Ok(());
-            }
-            if !contains(&covered, offset)
-                && let Some(span) = self.extract_image(id, input, size, offset, kind)?
-            {
-                cover(&mut covered, span);
-            }
-        }
+        let mut covered = Coverage::default();
+        self.extract_candidates(id, input, size, candidates.hits, &mut covered)?;
+        let covered = &mut covered.data;
         if !is_executable
-            && !contains(&covered, 0)
+            && !contains(covered, 0)
             && let Some(before) = codec::damaged_xz(input, size)?
         {
             if let Err(Problem::Limited(reason)) = self.budget.charge_candidate() {
@@ -379,11 +332,11 @@ impl Engine<'_> {
                     damaged_signature: Some(before),
                 },
             )? {
-                cover(&mut covered, span);
+                cover(covered, span);
             }
         }
         if !is_executable
-            && !contains(&covered, 0)
+            && !contains(covered, 0)
             && &prefix != wrp::MAGIC
             && wrp::damaged_prefix(input, size)?
         {
@@ -392,10 +345,10 @@ impl Engine<'_> {
                 return Ok(());
             }
             if let Some(span) = self.extract_wrp(id, input, size, 0, true)? {
-                cover(&mut covered, span);
+                cover(covered, span);
             }
         }
-        if !contains(&covered, 0) && size >= 6 && zlib_prefix(prefix) {
+        if !contains(covered, 0) && size >= 6 && zlib_prefix(prefix) {
             if let Err(Problem::Limited(reason)) = self.budget.charge_candidate() {
                 self.note_limit(id, reason);
                 return Ok(());
@@ -410,11 +363,11 @@ impl Engine<'_> {
                 self.report.findings.push(zlib);
             } else {
                 if let Some(span) = self.extract_stream(id, input, size, 0, Codec::Zlib)? {
-                    cover(&mut covered, span);
+                    cover(covered, span);
                 }
             }
         }
-        if !contains(&covered, 0)
+        if !contains(covered, 0)
             && size >= 20
             && prefix[2] == 8
             && prefix[3] & 0xe0 == 0
@@ -728,75 +681,93 @@ impl Engine<'_> {
         Ok(span)
     }
 
-    fn extract_containers(
+    fn extract_candidates(
         &mut self,
         id: usize,
         input: &mut File,
         size: u64,
-        candidates: &scan::Candidates,
-        covered: &mut BTreeMap<u64, u64>,
+        candidates: Vec<scan::Candidate>,
+        covered: &mut Coverage,
     ) -> io::Result<()> {
+        use scan::Format;
         use std::cmp::Reverse;
 
-        // Start offsets let outer containers claim ranges before embedded records are visited.
-        let mut jobs = Vec::new();
-        for &end in &candidates.zip {
-            if self.budget.check_time().is_err() {
-                self.note_limit(id, "time budget");
-                return Ok(());
-            }
-            jobs.push((
-                zip::start_hint(input, end)?,
-                ContainerCandidate::ZipEnd,
-                Reverse(end),
-            ));
+        let mut jobs = Vec::with_capacity(candidates.len());
+        for candidate in candidates {
+            let zip = if matches!(candidate.format, Format::ZipEnd) {
+                if self.budget.check_time().is_err() {
+                    self.note_limit(id, "time budget");
+                    return Ok(());
+                }
+                match zip::Header::probe(input, size, candidate.offset) {
+                    Ok(header) => Some(header),
+                    Err(error) => {
+                        let mut finding = Finding::new(id, "zip", candidate.offset);
+                        finding.failed(error)?;
+                        self.report.findings.push(finding);
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+            jobs.push(ExtractionJob { candidate, zip });
         }
-        jobs.extend(
-            candidates
-                .zip_local
-                .iter()
-                .map(|&offset| (offset, ContainerCandidate::ZipLocal, Reverse(offset))),
-        );
-        jobs.extend(candidates.tar.iter().filter_map(|&offset| {
-            let start = offset.checked_sub(tar::MAGIC_OFFSET)?;
-            Some((start, ContainerCandidate::Tar, Reverse(start)))
-        }));
-        jobs.sort_unstable();
-
-        // A readable ZIP directory takes precedence over recovery from its local records.
-        // Even a partially unpacked archive keeps that relationship.
-        let mut recognized_zip = BTreeMap::new();
-        for (start, kind, Reverse(marker)) in jobs {
+        jobs.sort_by_key(|job| {
+            (
+                job.start(),
+                job.candidate.format.priority(),
+                Reverse(job.candidate.offset),
+            )
+        });
+        for job in jobs {
             if self.budget.check_time().is_err() {
                 self.note_limit(id, "time budget");
-                return Ok(());
+                break;
             }
-            if contains(covered, start) && contains(covered, marker) {
+            let scan::Candidate { offset, format } = job.candidate;
+            let last = job.zip.map_or(offset, |header| header.archive_end - 1);
+            let known_header = match format {
+                Format::ZipLocal => covered.zip_headers.contains(&offset),
+                Format::Tar => covered.tar_headers.contains(&offset),
+                _ => false,
+            };
+            if known_header || covered.covers(job.start(), last) {
                 continue;
             }
-            let zip = match kind {
-                ContainerCandidate::ZipEnd => self.extract_zip(id, input, size, marker)?,
-                ContainerCandidate::ZipLocal if !contains(&recognized_zip, start) => {
-                    self.recover_local_zip(id, input, size, start)?
-                }
-                ContainerCandidate::Tar => {
-                    self.extract_tar(id, input, size, start, covered)?;
-                    continue;
-                }
-                ContainerCandidate::ZipLocal => continue,
-            };
-            if let Some((span, complete)) = zip {
-                cover(&mut recognized_zip, span);
-                if complete {
-                    cover(covered, span);
-                }
+            if let Err(Problem::Limited(reason)) = self.budget.charge_candidate() {
+                self.note_limit(id, reason);
+                break;
             }
-        }
-        for &offset in &candidates.zip_short {
-            if !contains(covered, offset) {
-                let mut finding = Finding::new(id, "zip", offset);
-                finding.failed(invalid("truncated ZIP end record"))?;
-                self.report.findings.push(finding);
+            let output_range = match format {
+                Format::ZipEnd => {
+                    self.extract_zip(
+                        id,
+                        input,
+                        offset,
+                        job.zip.expect("prepared ZIP header"),
+                        covered,
+                    )?;
+                    None
+                }
+                Format::ZipLocal => {
+                    self.recover_local_zip(id, input, size, offset, covered)?;
+                    None
+                }
+                Format::Tar => {
+                    self.extract_tar(id, input, size, offset, covered)?;
+                    None
+                }
+                Format::Archive { seven } => {
+                    self.extract_native_archive(id, input, size, offset, seven)?
+                }
+                Format::Wrp => self.extract_wrp(id, input, size, offset, false)?,
+                Format::Stream(codec) => self.extract_stream(id, input, size, offset, codec)?,
+                Format::Hexdump => self.extract_hexdump(id, input, size, offset)?,
+                Format::Image(kind) => self.extract_image(id, input, size, offset, kind)?,
+            };
+            if let Some(span) = output_range {
+                cover(&mut covered.data, span);
             }
         }
         Ok(())
@@ -806,16 +777,17 @@ impl Engine<'_> {
         &mut self,
         id: usize,
         input: &mut File,
-        size: u64,
         end: u64,
-    ) -> io::Result<Option<(Span, bool)>> {
+        header: zip::Header,
+        covered: &mut Coverage,
+    ) -> io::Result<()> {
         let mut finding = Finding::new(id, "zip", end);
-        let archive = match zip::Archive::probe(input, size, end, &mut self.budget) {
+        let archive = match zip::Archive::read_directory(input, header, &mut self.budget) {
             Ok(archive) => archive,
             Err(error) => {
                 finding.failed(error)?;
                 self.report.findings.push(finding);
-                return Ok(None);
+                return Ok(());
             }
         };
         finding.offset = archive.span.offset;
@@ -839,6 +811,14 @@ impl Engine<'_> {
 
         let mut complete = true;
         for entry in &archive.entries {
+            covered.zip_headers.insert(entry.header_offset);
+            if let Some(span) = entry.comment {
+                let mut comment = Finding::new(id, "zip-entry-comment", span.offset);
+                comment.container_offset = Some(archive.span.offset);
+                comment.name = Some(entry.name.clone());
+                comment.span = Some(span);
+                self.report.findings.push(comment);
+            }
             let mut finding = Finding::new(id, "zip-entry", entry.header_offset);
             finding.name = Some(entry.name.clone());
             finding.container_offset = Some(archive.span.offset);
@@ -847,6 +827,7 @@ impl Engine<'_> {
                 finding.failed(error)?;
                 complete = false;
             }
+            covered.retain_output(&finding);
             let time_exhausted = self.budget.check_time().is_err();
             self.report.findings.push(finding);
             if time_exhausted {
@@ -859,11 +840,7 @@ impl Engine<'_> {
         if !complete {
             self.report.findings[container].status = Status::Partial;
         }
-        let body = Span {
-            offset: archive.span.offset,
-            length: comment_start - archive.span.offset,
-        };
-        Ok(Some((body, complete)))
+        Ok(())
     }
 
     fn extract_entry(
@@ -928,7 +905,8 @@ impl Engine<'_> {
         input: &mut File,
         size: u64,
         offset: u64,
-    ) -> io::Result<Option<(Span, bool)>> {
+        covered: &mut Coverage,
+    ) -> io::Result<()> {
         let mut finding = Finding::new(id, "zip", offset);
         finding.status = Status::Partial;
         finding.detail =
@@ -936,11 +914,10 @@ impl Engine<'_> {
         let container = self.report.findings.len();
         self.report.findings.push(finding);
         let mut next = offset;
-        let mut verified = true;
         while size - next >= 4 {
             let mut signature = [0; 4];
             read_at(input, next, &mut signature)?;
-            if &signature != zip::LOCAL {
+            if &signature != zip::LOCAL || !covered.zip_headers.insert(next) {
                 break;
             }
             let mut finding = Finding::new(id, "zip-entry", next);
@@ -958,7 +935,6 @@ impl Engine<'_> {
                         self.report.findings[container].status = finding.status;
                     }
                     self.report.findings.push(finding);
-                    verified = false;
                     break;
                 }
             };
@@ -998,8 +974,8 @@ impl Engine<'_> {
             });
             if let Err(error) = outcome {
                 finding.failed(error)?;
-                verified = false;
             }
+            covered.retain_output(&finding);
             let stop = finding.status == Status::Limited
                 || (descriptor.is_some() && finding.status != Status::Complete);
             self.report.findings.push(finding);
@@ -1015,7 +991,7 @@ impl Engine<'_> {
             length: next - offset,
         });
         self.report.findings[container].span = span;
-        Ok(span.map(|span| (span, verified)))
+        Ok(())
     }
 
     fn extract_native_archive(
@@ -1186,7 +1162,7 @@ impl Engine<'_> {
         input: &mut File,
         size: u64,
         offset: u64,
-        covered: &mut BTreeMap<u64, u64>,
+        covered: &mut Coverage,
     ) -> io::Result<()> {
         let mut finding = Finding::new(id, "tar", offset);
         let archive = match tar::Archive::probe(input, size, offset, &mut self.budget) {
@@ -1205,13 +1181,7 @@ impl Engine<'_> {
         self.report.findings.push(finding);
         for entry in archive.entries {
             // The signature scan also finds each member header as a potential TAR start.
-            cover(
-                covered,
-                Span {
-                    offset: entry.offset,
-                    length: 1,
-                },
-            );
+            covered.tar_headers.insert(entry.offset);
             let mut finding = Finding::new(id, "tar-entry", entry.offset);
             finding.name = Some(entry.name);
             finding.container_offset = Some(offset);
@@ -1241,9 +1211,7 @@ impl Engine<'_> {
                 finding.failed(error)?;
                 self.report.findings[container].status = Status::Partial;
             }
-            if finding.output.is_some() && entry.data.length != 0 {
-                cover(covered, entry.data);
-            }
+            covered.retain_output(&finding);
             self.report.findings.push(finding);
             if self.budget.check_time().is_err() {
                 self.note_limit(id, "time budget");

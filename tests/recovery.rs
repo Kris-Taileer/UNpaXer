@@ -264,6 +264,32 @@ fn zip_comment_is_a_readable_range_for_other_detectors() {
 }
 
 #[test]
+fn finds_images_in_zip_entry_comments() {
+    let name = b"note.txt";
+    let (mut archive, directory) = zip(&[(name, PAYLOAD, 8)]);
+    let image = png(1, 1, &zlib(&[0, 0, 0, 0]));
+    let offset = archive.len() - 22;
+    put16(&mut archive, directory + 32, image.len() as u16);
+    put32(
+        &mut archive,
+        offset + 12,
+        (46 + name.len() + image.len()) as u32,
+    );
+    archive.splice(offset..offset, image.iter().copied());
+    let (work, report) = analyze(&archive, Limits::default());
+    let span = Some(Span {
+        offset: offset as u64,
+        length: image.len() as u64,
+    });
+    let comment = finding(&report, "zip-entry-comment");
+    assert_eq!(comment.name.as_deref(), Some("note.txt"));
+    assert_eq!(comment.span, span);
+    let carved = finding(&report, "png");
+    assert_eq!(carved.span, span);
+    assert_eq!(artifact(&work, &report, carved.output.unwrap()), image);
+}
+
+#[test]
 fn stored_containers_recurse_from_the_outer_member_once() {
     let (inner_zip, _) = zip(&[(b"note.txt", PAYLOAD, 8)]);
     let inner_tar = tar(b"note.txt", PAYLOAD);
@@ -301,6 +327,30 @@ fn stored_containers_recurse_from_the_outer_member_once() {
 }
 
 #[test]
+fn decompresses_gzip_before_searching_its_visible_zip_bytes() {
+    let (zip, _) = zip(&[(b"note.txt", PAYLOAD, 8)]);
+    let mut gzip = GzEncoder::new(Vec::new(), Compression::none());
+    gzip.write_all(&zip).unwrap();
+    let input = gzip.finish().unwrap();
+    assert!(memchr::memmem::find(&input, &zip).is_some());
+    let (work, report) = analyze(&input, Limits::default());
+    assert_eq!(artifact(&work, &report, 1), zip);
+    assert_eq!(artifact(&work, &report, 2), PAYLOAD);
+    assert_eq!(finding(&report, "gzip").output, Some(1));
+    assert_eq!(finding(&report, "zip-entry").source, 1);
+    assert_eq!(
+        report
+            .findings
+            .iter()
+            .filter(|item| item.format == "zip-entry")
+            .count(),
+        1
+    );
+    assert_eq!(report.decoded_bytes, (zip.len() + PAYLOAD.len()) as u64);
+    assert_eq!(report.artifacts[2].depth, 2);
+}
+
+#[test]
 fn incomplete_zip_marker_leaves_the_candidate_budget_for_gzip() {
     let mut input = gzip(PAYLOAD);
     input.extend_from_slice(b"PK\x05\x06");
@@ -313,6 +363,33 @@ fn incomplete_zip_marker_leaves_the_candidate_budget_for_gzip() {
     );
     assert_eq!(artifact(&work, &report, 1), PAYLOAD);
     assert!(report.findings.iter().all(|f| f.status != Status::Limited));
+}
+
+#[test]
+fn invalid_full_zip_end_record_is_rejected_before_the_candidate_budget() {
+    let mut input = gzip(PAYLOAD);
+    let mut end = [0; 22];
+    end[..4].copy_from_slice(b"PK\x05\x06");
+    put16(&mut end, 8, 2);
+    put16(&mut end, 10, 2);
+    put32(&mut end, 12, 1);
+    input.extend(end);
+    let (work, report) = analyze(
+        &input,
+        Limits {
+            max_candidates: 1,
+            ..Limits::default()
+        },
+    );
+    assert_eq!(finding(&report, "zip").status, Status::Rejected);
+    assert_eq!(finding(&report, "gzip").status, Status::Complete);
+    assert_eq!(artifact(&work, &report, 1), PAYLOAD);
+    assert!(
+        report
+            .findings
+            .iter()
+            .all(|item| item.status != Status::Limited)
+    );
 }
 
 #[test]

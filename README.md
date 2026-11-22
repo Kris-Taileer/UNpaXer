@@ -38,6 +38,8 @@ Sample views test both bit orders and initial bit alignment. Known JPEG, PNG, ot
 
 The report records a source artifact ID, offsets within that artifact, the inferred byte changes, checks performed, and the ID of each output. Identical artifacts share storage. Rejected, unsupported, and budget-limited candidates are visible in the report. A successful CLI exit means the report was written. Check finding statuses for the result of each extraction.
 
+For scanned ranges of at least 4 MiB, UNpaXer uses up to eight Rust threads to search overlapping segments. The main thread orders candidates by source offset, applies extraction budgets, and writes findings. When a decoded stream or archive member already hands a byte range to recursion, the scanner skips candidates inside that range. ZIP archive and entry comments remain available for detection inside the original file.
+
 The scan, decoder input, output, depth, count, and time budgets are configurable. XZ decoding has a 128 MiB memory cap. Zstd caps its decoder window at 128 MiB. Built-in recovery currently requires dictionary-free zlib, Zstd, and LZ4 streams.
 
 ## UPX

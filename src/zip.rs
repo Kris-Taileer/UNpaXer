@@ -25,6 +25,7 @@ pub(crate) struct Entry {
     pub crc: u32,
     pub header_offset: u64,
     pub directory: bool,
+    pub comment: Option<Span>,
     raw_name: Vec<u8>,
     flags: u16,
 }
@@ -41,38 +42,24 @@ impl Archive {
         end_offset: u64,
         budget: &mut Budget,
     ) -> Result<Self, Problem> {
-        let mut end = [0; END_HEADER_LEN as usize];
-        read_at(input, end_offset, &mut end)?;
-        let archive_end = end_offset
-            .checked_add(END_HEADER_LEN + u64::from(le16(&end, 20)))
-            .filter(|&end| end <= file_size)
-            .ok_or_else(|| invalid("ZIP comment extends beyond input"))?;
-        let directory = directory(input, &end, end_offset)?;
-        let central_offset = directory
-            .end
-            .checked_sub(directory.size)
-            .ok_or_else(|| invalid("ZIP central directory starts before input"))?;
-        let origin = central_offset
-            .checked_sub(directory.offset)
-            .ok_or_else(|| invalid("invalid ZIP central directory offset"))?;
-        if directory
-            .origin
-            .is_some_and(|from_locator| from_locator != origin)
-        {
-            return Err(invalid(
-                "inconsistent ZIP64 locator and central directory offsets",
-            ));
-        }
-        if directory.count > directory.size / 46 {
-            return Err(invalid("ZIP central directory is too short"));
-        }
+        let header = Header::probe(input, file_size, end_offset)?;
+        Self::read_directory(input, header, budget)
+    }
 
+    pub(crate) fn read_directory(
+        input: &mut File,
+        header: Header,
+        budget: &mut Budget,
+    ) -> Result<Self, Problem> {
+        let Header {
+            archive_end,
+            start: origin,
+            central_offset,
+            directory,
+        } = header;
         // The central directory duplicates the metadata used to verify each local record.
         let mut entries = Vec::new();
         let mut first_header = central_offset;
-        if directory.count == 0 && (directory.size != 0 || directory.offset != 0) {
-            return Err(invalid("inconsistent empty ZIP directory"));
-        }
         input.seek(io::SeekFrom::Start(central_offset))?;
         let mut next = central_offset;
         for _ in 0..directory.count {
@@ -99,6 +86,10 @@ impl Archive {
             if name_size > 4096 {
                 return Err(Problem::Limited("ZIP filename length"));
             }
+            let comment = (comment_size != 0).then_some(Span {
+                offset: next + record_len - comment_size,
+                length: comment_size,
+            });
             next += record_len;
             let mut raw_name = vec![0; name_size];
             input.read_exact(&mut raw_name)?;
@@ -125,6 +116,7 @@ impl Archive {
                 crc: le32(&info, 16),
                 header_offset,
                 directory,
+                comment,
                 raw_name,
                 flags,
             });
@@ -180,21 +172,58 @@ impl Archive {
     }
 }
 
-/// Full validation still happens in Archive::probe. This only orders candidate containers.
-pub(crate) fn start_hint(input: &mut File, offset: u64) -> io::Result<u64> {
-    let mut header = [0; END_HEADER_LEN as usize];
-    read_at(input, offset, &mut header)?;
-    match directory(input, &header, offset) {
-        Ok(directory) => Ok(directory
+#[derive(Clone, Copy)]
+pub(crate) struct Header {
+    pub start: u64,
+    pub archive_end: u64,
+    central_offset: u64,
+    directory: Directory,
+}
+
+impl Header {
+    pub(crate) fn probe(
+        input: &mut File,
+        file_size: u64,
+        end_offset: u64,
+    ) -> Result<Self, Problem> {
+        if file_size - end_offset < END_HEADER_LEN {
+            return Err(invalid("truncated ZIP end record"));
+        }
+        let mut end = [0; END_HEADER_LEN as usize];
+        read_at(input, end_offset, &mut end)?;
+        let archive_end = end_offset
+            .checked_add(END_HEADER_LEN + u64::from(le16(&end, 20)))
+            .filter(|&end| end <= file_size)
+            .ok_or_else(|| invalid("ZIP comment extends beyond input"))?;
+        let directory = directory(input, &end, end_offset)?;
+        let central_offset = directory
             .end
             .checked_sub(directory.size)
-            .and_then(|central| central.checked_sub(directory.offset))
-            .unwrap_or(0)),
-        Err(Problem::Io(error)) => Err(error),
-        Err(_) => Ok(0),
+            .ok_or_else(|| invalid("ZIP central directory starts before input"))?;
+        let start = central_offset
+            .checked_sub(directory.offset)
+            .ok_or_else(|| invalid("invalid ZIP central directory offset"))?;
+        if directory.origin.is_some_and(|locator| locator != start) {
+            return Err(invalid(
+                "inconsistent ZIP64 locator and central directory offsets",
+            ));
+        }
+        if directory.count > directory.size / 46 {
+            return Err(invalid("ZIP central directory is too short"));
+        }
+        if directory.count == 0 && (directory.size != 0 || directory.offset != 0) {
+            return Err(invalid("inconsistent empty ZIP directory"));
+        }
+        Ok(Self {
+            start,
+            archive_end,
+            central_offset,
+            directory,
+        })
     }
 }
 
+#[derive(Clone, Copy)]
 struct Directory {
     count: u64,
     size: u64,
@@ -369,6 +398,7 @@ impl Entry {
                     && local.name.ends_with(b"/")
                     && local.size == 0
                     && local.compressed == 0,
+                comment: None,
                 raw_name: local.name,
                 flags: local.flags,
             },

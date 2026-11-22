@@ -1,29 +1,71 @@
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::LazyLock;
+use std::thread;
 
 use memchr::memmem::Finder;
 use sha2::{Digest, Sha256};
 
-use crate::{Budget, Problem, archive, codec::XZ_MAGIC, hexdump, image, read_at, tar, wrp, zip};
+use crate::{Budget, Codec, archive, codec::XZ_MAGIC, hexdump, image, read_at, tar, wrp, zip};
 
 pub(crate) const GZIP: &[u8; 3] = b"\x1f\x8b\x08";
-const CHUNK: usize = 64 * 1024;
+const SEGMENT: usize = 1024 * 1024;
+const MAX_THREADS: usize = 8;
 const OVERLAP: usize = scan_overlap();
-static FINDERS: LazyLock<[Finder<'static>; 12]> = LazyLock::new(|| {
+
+#[derive(Clone, Copy)]
+pub(crate) enum Format {
+    ZipEnd,
+    ZipLocal,
+    Tar,
+    Archive { seven: bool },
+    Wrp,
+    Stream(Codec),
+    Hexdump,
+    Image(image::Kind),
+}
+
+impl Format {
+    pub(crate) fn priority(self) -> u8 {
+        match self {
+            Self::ZipEnd => 0,
+            Self::ZipLocal => 2,
+            _ => 1,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Candidate {
+    pub offset: u64,
+    pub format: Format,
+}
+
+static FINDERS: LazyLock<[(Finder<'static>, Format); 12]> = LazyLock::new(|| {
+    use Format::*;
     [
-        Finder::new(zip::END),
-        Finder::new(GZIP),
-        Finder::new(wrp::MAGIC),
-        Finder::new(hexdump::FIRST_ROW),
-        Finder::new(XZ_MAGIC),
-        Finder::new(b"BZh"),
-        Finder::new(b"\x28\xb5\x2f\xfd"),
-        Finder::new(b"\x04\x22\x4d\x18"),
-        Finder::new(tar::MAGIC),
-        Finder::new(zip::LOCAL),
-        Finder::new(archive::SEVEN),
-        Finder::new(archive::RAR),
+        (Finder::new(zip::END), ZipEnd),
+        (Finder::new(zip::LOCAL), ZipLocal),
+        (Finder::new(tar::MAGIC), Tar),
+        (Finder::new(archive::SEVEN), Archive { seven: true }),
+        (Finder::new(archive::RAR), Archive { seven: false }),
+        (Finder::new(wrp::MAGIC), Wrp),
+        (
+            Finder::new(GZIP),
+            Stream(Codec::Gzip {
+                damaged_signature: None,
+            }),
+        ),
+        (
+            Finder::new(XZ_MAGIC),
+            Stream(Codec::Xz {
+                damaged_signature: None,
+            }),
+        ),
+        (Finder::new(b"BZh"), Stream(Codec::Bzip2)),
+        (Finder::new(b"\x28\xb5\x2f\xfd"), Stream(Codec::Zstd)),
+        (Finder::new(b"\x04\x22\x4d\x18"), Stream(Codec::Lz4)),
+        (Finder::new(hexdump::FIRST_ROW), Hexdump),
     ]
 });
 static IMAGE_FINDERS: LazyLock<Vec<Finder<'static>>> = LazyLock::new(|| {
@@ -49,20 +91,7 @@ const fn scan_overlap() -> usize {
 
 #[derive(Default)]
 pub(crate) struct Candidates {
-    pub zip: Vec<u64>,
-    pub zip_short: Vec<u64>,
-    pub zip_local: Vec<u64>,
-    pub seven: Vec<u64>,
-    pub rar: Vec<u64>,
-    pub gzip: Vec<u64>,
-    pub wrp: Vec<u64>,
-    pub hexdump: Vec<u64>,
-    pub xz: Vec<u64>,
-    pub bzip2: Vec<u64>,
-    pub zstd: Vec<u64>,
-    pub lz4: Vec<u64>,
-    pub tar: Vec<u64>,
-    pub images: Vec<(u64, image::Kind)>,
+    pub hits: Vec<Candidate>,
     pub elf_upx_marker: Option<u64>,
     pub limited: Option<&'static str>,
     pub sha256: Option<String>,
@@ -75,80 +104,91 @@ pub(crate) fn find(
     hash_input: bool,
     elf: bool,
 ) -> io::Result<Candidates> {
-    let mut result = Candidates::default();
     let length = size.min(budget.scan_left);
+    let workers = if length >= 4 * SEGMENT as u64 {
+        thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(MAX_THREADS)
+    } else {
+        1
+    };
+    find_with_workers(input, size, length, budget, hash_input, elf, workers)
+}
+
+fn find_with_workers(
+    input: &mut File,
+    size: u64,
+    length: u64,
+    budget: &mut Budget,
+    hash_input: bool,
+    elf: bool,
+    workers: usize,
+) -> io::Result<Candidates> {
+    let mut result = Candidates::default();
     let mut hash = (hash_input && length == size).then(Sha256::new);
-    let mut block = vec![0; length.min(CHUNK as u64) as usize + OVERLAP];
+    // A separate bounded observation buffer leaves room to discard raw hits before probing.
+    let observations = budget.candidates_left.saturating_mul(4).clamp(4096, 131072);
+    let batch = SEGMENT * workers;
+    let mut block = vec![0; length.min(batch as u64) as usize + OVERLAP];
     input.seek(SeekFrom::Start(0))?;
     let mut offset = 0;
     let mut carry = 0;
-    'scan: while offset < length {
+    while offset < length {
         if budget.check_time().is_err() {
             result.limited = Some("time budget");
-            return Ok(result);
+            break;
         }
-        let count = (length - offset).min(CHUNK as u64) as usize;
-        input.read_exact(&mut block[carry..carry + count])?;
-        if let Some(hash) = &mut hash {
-            hash.update(&block[carry..carry + count]);
-        }
+        let count = (length - offset).min(batch as u64) as usize;
+        let end = carry + count;
+        input.read_exact(&mut block[carry..end])?;
         budget.scan_left -= count as u64;
         if elf && offset == 0 {
             result.elf_upx_marker =
-                memchr::memmem::find(&block[..count], b"UPX!").map(|found| found as u64);
+                memchr::memmem::find(&block[..count.min(65536)], b"UPX!").map(|found| found as u64);
         }
-        let available = carry + count;
-        let destinations = [
-            &mut result.zip,
-            &mut result.gzip,
-            &mut result.wrp,
-            &mut result.hexdump,
-            &mut result.xz,
-            &mut result.bzip2,
-            &mut result.zstd,
-            &mut result.lz4,
-            &mut result.tar,
-            &mut result.zip_local,
-            &mut result.seven,
-            &mut result.rar,
-        ];
-        for (finder, dest) in FINDERS.iter().zip(destinations) {
-            let width = finder.needle().len();
-            for found in finder.find_iter(&block[..available]) {
-                if found + width <= carry {
-                    continue;
+        let source = &block[..end];
+        let base = offset - carry as u64;
+        let room = observations - result.hits.len();
+        let hits = if count <= SEGMENT {
+            if let Some(hash) = &mut hash {
+                hash.update(&source[carry..]);
+            }
+            vec![search_segment(source, carry, end, base, room)]
+        } else {
+            thread::scope(|scope| {
+                let tasks = (carry..end)
+                    .step_by(SEGMENT)
+                    .map(|start| {
+                        scope.spawn(move || {
+                            search_segment(source, start, (start + SEGMENT).min(end), base, room)
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                if let Some(hash) = &mut hash {
+                    hash.update(&source[carry..]);
                 }
-                let position = offset - carry as u64 + found as u64;
-                if finder.needle() == zip::END && size - position < zip::END_HEADER_LEN {
-                    result.zip_short.push(position);
-                    continue;
-                }
-                if let Err(Problem::Limited(reason)) = budget.charge_candidate() {
-                    result.limited = Some(reason);
-                    if offset + count as u64 == size {
-                        offset = size;
-                    }
-                    break 'scan;
-                }
-                dest.push(position);
+                tasks
+                    .into_iter()
+                    .map(|task| task.join().expect("signature search worker panicked"))
+                    .collect()
+            })
+        };
+        offset += count as u64;
+        for (mut found, truncated) in hits {
+            let remaining = observations - result.hits.len();
+            let exhausted = truncated || found.len() > remaining;
+            found.truncate(remaining);
+            result.hits.append(&mut found);
+            if exhausted {
+                result.limited = Some("signature observation budget");
+                break;
             }
         }
-        if let Err(Problem::Limited(reason)) = find_images(
-            &block[..available],
-            offset,
-            carry,
-            budget,
-            &mut result.images,
-        ) {
-            result.limited = Some(reason);
-            if offset + count as u64 == size {
-                offset = size;
-            }
+        if result.limited.is_some() {
             break;
         }
-        offset += count as u64;
-        carry = OVERLAP.min(available);
-        block.copy_within(available - carry..available, 0);
+        carry = OVERLAP.min(end);
+        block.copy_within(end - carry..end, 0);
     }
     if result.limited.is_none() && length < size {
         result.limited = Some("scan byte budget");
@@ -159,13 +199,40 @@ pub(crate) fn find(
     Ok(result)
 }
 
-fn find_images(
-    block: &[u8],
-    offset: u64,
-    carry: usize,
-    budget: &mut Budget,
-    images: &mut Vec<(u64, image::Kind)>,
-) -> Result<(), Problem> {
+fn search_segment(
+    source: &[u8],
+    start: usize,
+    end: usize,
+    base: u64,
+    limit: usize,
+) -> (Vec<Candidate>, bool) {
+    let origin = start.saturating_sub(OVERLAP);
+    let carry = start - origin;
+    let block = &source[origin..end];
+    let base = base + origin as u64;
+    let mut hits = Vec::new();
+    for (finder, format) in FINDERS.iter() {
+        let width = finder.needle().len();
+        for found in finder.find_iter(block) {
+            if found + width <= carry {
+                continue;
+            }
+            let mut offset = base + found as u64;
+            if matches!(format, Format::Tar) {
+                let Some(start) = offset.checked_sub(tar::MAGIC_OFFSET) else {
+                    continue;
+                };
+                offset = start;
+            }
+            if hits.len() == limit {
+                return (hits, true);
+            }
+            hits.push(Candidate {
+                offset,
+                format: *format,
+            });
+        }
+    }
     for (finder, signature) in IMAGE_FINDERS.iter().zip(image::SIGNATURES) {
         for found in finder.find_iter(block) {
             let end = found + signature.lookahead;
@@ -174,16 +241,76 @@ fn find_images(
             }
             let start = found - signature.before;
             if signature.plausible(&block[start..end]) {
-                budget.charge_candidate()?;
-                images.push((offset - carry as u64 + start as u64, signature.kind));
+                if hits.len() == limit {
+                    return (hits, true);
+                }
+                hits.push(Candidate {
+                    offset: base + start as u64,
+                    format: Format::Image(signature.kind),
+                });
             }
         }
     }
-    Ok(())
+    (hits, false)
 }
 
 pub(crate) fn prefix(input: &mut File, size: u64) -> io::Result<[u8; 4]> {
     let mut prefix = [0; 4];
     read_at(input, 0, &mut prefix[..size.min(4) as usize])?;
     Ok(prefix)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn worker_counts_agree_on_signatures_crossing_segment_edges() {
+        let mut bytes = vec![0xa5; 5 * SEGMENT];
+        bytes[SEGMENT - 1..SEGMENT + 2].copy_from_slice(GZIP);
+        let riff = b"RIFF\x10\0\0\0WEBP";
+        bytes[3 * SEGMENT - 10..3 * SEGMENT + 2].copy_from_slice(riff);
+        let mut input = tempfile::tempfile().unwrap();
+        input.write_all(&bytes).unwrap();
+        let length = bytes.len() as u64;
+        let mut run = |workers| {
+            let mut budget = Budget {
+                started: Instant::now(),
+                duration: Duration::from_secs(60),
+                scan_left: length,
+                decoder_left: 0,
+                output_left: 0,
+                candidates_left: 1,
+                entries_left: 0,
+            };
+            let result = find_with_workers(
+                &mut input,
+                length,
+                length,
+                &mut budget,
+                true,
+                false,
+                workers,
+            )
+            .unwrap();
+            assert_eq!(budget.scan_left, 0);
+            assert_eq!(budget.candidates_left, 1);
+            assert_eq!(result.limited, None);
+            assert_eq!(result.hits.len(), 2);
+            assert!(matches!(
+                result.hits[0].format,
+                Format::Stream(Codec::Gzip { .. })
+            ));
+            assert!(matches!(
+                result.hits[1].format,
+                Format::Image(image::Kind::Webp)
+            ));
+            assert_eq!(result.hits[0].offset, SEGMENT as u64 - 1);
+            assert_eq!(result.hits[1].offset, 3 * SEGMENT as u64 - 10);
+            result.sha256
+        };
+        assert_eq!(run(1), run(3));
+    }
 }
