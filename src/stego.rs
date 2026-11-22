@@ -217,48 +217,23 @@ fn jpeg_coefficients(bytes: &[u8]) -> Result<Carrier, Problem> {
     }
 }
 
+pub(crate) struct View<'a> {
+    pub info: StegoInfo,
+    pub bytes: &'a [u8],
+    pub matches: Vec<(usize, Payload)>,
+    pub text: Option<String>,
+}
+
 pub(crate) fn views(
     carrier: &Carrier,
-    mut visit: impl FnMut(StegoInfo, &[u8]) -> Result<(), Problem>,
+    visit: impl FnMut(View<'_>) -> Result<(), Problem>,
 ) -> Result<(), Problem> {
-    let mut aligned = Vec::new();
-    original_views(carrier, |mut info, bytes| {
-        visit(info, bytes)?;
-        for shift in 1..8 {
-            align(
-                bytes,
-                HEADER_SEARCH + 32,
-                shift,
-                info.lsb_first,
-                &mut aligned,
-            );
-            if signatures(&aligned).is_empty() && text_hint(&aligned).is_none() {
-                continue;
-            }
-            align(bytes, bytes.len(), shift, info.lsb_first, &mut aligned);
-            info.skip_bits = shift;
-            visit(info, &aligned)?;
-        }
-        Ok(())
-    })
-}
-
-fn align(bytes: &[u8], max: usize, shift: u8, lsb: bool, output: &mut Vec<u8>) {
-    output.clear();
-    output.extend(bytes.windows(2).take(max).map(|pair| {
-        if lsb {
-            pair[0] >> shift | pair[1] << (8 - shift)
-        } else {
-            pair[0] << shift | pair[1] >> (8 - shift)
-        }
-    }));
-}
-
-fn original_views(
-    carrier: &Carrier,
-    mut visit: impl FnMut(StegoInfo, &[u8]) -> Result<(), Problem>,
-) -> Result<(), Problem> {
-    let mut buffer = Vec::new();
+    let mut projections = Projections {
+        visit,
+        prefix: Vec::new(),
+        packed: Vec::new(),
+        aligned: Vec::new(),
+    };
     match carrier {
         Carrier::Pixels(raster) => {
             let mut subsets: Vec<_> = raster
@@ -287,41 +262,34 @@ fn original_views(
                     .collect();
                 for column_major in [false, true] {
                     let order = if column_major { "columns" } else { "rows" };
-                    visit_planes(
-                        raster.method,
-                        channels,
-                        order,
-                        &mut buffer,
-                        &mut visit,
-                        |plane, bits, lsb, dest| {
-                            let pixels = (0..raster.width * raster.height).map(|index| {
-                                if column_major {
-                                    index % raster.height * raster.width + index / raster.height
-                                } else {
-                                    index
-                                }
-                            });
-                            let values = pixels.flat_map(|pixel| {
-                                indices.iter().map(move |&channel| {
-                                    raster.data[pixel * raster.channels.len() + channel]
-                                })
-                            });
-                            pack(values, plane, bits, lsb, dest);
-                        },
-                    )?;
+                    projections.planes(raster.method, channels, order, |info, limit, dest| {
+                        let pixels = (0..raster.width * raster.height).map(|index| {
+                            if column_major {
+                                index % raster.height * raster.width + index / raster.height
+                            } else {
+                                index
+                            }
+                        });
+                        let values = pixels.flat_map(|pixel| {
+                            indices.iter().map(move |&channel| {
+                                raster.data[pixel * raster.channels.len() + channel]
+                            })
+                        });
+                        pack(values, info, limit, dest);
+                    })?;
                 }
             }
         }
         Carrier::Coefficients { data, ends } => {
             if ends.len() > 1 {
-                coefficient_views(data, "all", &mut buffer, &mut visit)?;
+                projections.coefficients(data, "all")?;
             }
             let mut start = 0;
             for (&end, name) in
                 ends.iter()
                     .zip(["component-1", "component-2", "component-3", "component-4"])
             {
-                coefficient_views(&data[start..end], name, &mut buffer, &mut visit)?;
+                projections.coefficients(&data[start..end], name)?;
                 start = end;
             }
         }
@@ -329,71 +297,123 @@ fn original_views(
     Ok(())
 }
 
-fn coefficient_views(
-    samples: &[u8],
-    channels: &'static str,
-    buffer: &mut Vec<u8>,
-    visit: &mut impl FnMut(StegoInfo, &[u8]) -> Result<(), Problem>,
-) -> Result<(), Problem> {
-    let method = "jpeg-nonzero-ac-lsb";
-    let order = "component-block-zigzag";
-    visit_planes(
-        method,
-        channels,
-        order,
-        buffer,
-        visit,
-        |plane, bits, lsb, dest| {
-            pack(samples.iter().copied(), plane, bits, lsb, dest);
-        },
-    )?;
-    if samples.len() >= 128 {
-        for lsb in [false, true] {
-            let values = samples.iter().copied().filter(|sample| sample & 0x40 != 0);
-            pack(values, 0, 1, lsb, buffer);
-            visit(
-                StegoInfo::new("jpeg-ac-magnitude-at-least-two", channels, order, 0, 1, lsb),
-                buffer,
-            )?;
-            let values = samples.iter().map(|sample| (sample & 1) ^ (sample >> 7));
-            pack(values, 0, 1, lsb, buffer);
-            visit(
-                StegoInfo::new("jpeg-nonzero-ac-signed-parity", channels, order, 0, 1, lsb),
-                buffer,
-            )?;
-        }
-    }
-    Ok(())
+struct Projections<F> {
+    visit: F,
+    prefix: Vec<u8>,
+    packed: Vec<u8>,
+    aligned: Vec<u8>,
 }
 
-fn visit_planes(
-    method: &'static str,
-    channels: &'static str,
-    order: &'static str,
-    buffer: &mut Vec<u8>,
-    visit: &mut impl FnMut(StegoInfo, &[u8]) -> Result<(), Problem>,
-    mut generate: impl FnMut(u8, u8, bool, &mut Vec<u8>),
-) -> Result<(), Problem> {
-    for (plane, bits) in [(0, 1), (1, 1), (0, 2)] {
-        for lsb in [false, true] {
-            generate(plane, bits, lsb, buffer);
-            visit(
-                StegoInfo::new(method, channels, order, plane, bits, lsb),
-                buffer,
-            )?;
+impl<F: FnMut(View<'_>) -> Result<(), Problem>> Projections<F> {
+    fn project(
+        &mut self,
+        mut info: StegoInfo,
+        mut generate: impl FnMut(usize, &mut Vec<u8>),
+    ) -> Result<(), Problem> {
+        // Text hints inspect 100 bytes. Bit realignment can consume one extra byte.
+        const PREFIX: usize = 101;
+        generate(PREFIX, &mut self.prefix);
+        let mut generated = false;
+        for shift in 0..8 {
+            info.skip_bits = shift;
+            let head = if shift == 0 {
+                &self.prefix
+            } else {
+                align(&self.prefix, shift, info.lsb_first, &mut self.aligned);
+                &self.aligned
+            };
+            let matches = signatures(head);
+            let text = text_hint(head);
+            let bytes = if matches.is_empty() || self.prefix.len() < PREFIX {
+                head
+            } else {
+                if !generated {
+                    generate(usize::MAX, &mut self.packed);
+                    generated = true;
+                }
+                if shift == 0 {
+                    &self.packed
+                } else {
+                    align(&self.packed, shift, info.lsb_first, &mut self.aligned);
+                    &self.aligned
+                }
+            };
+            (self.visit)(View {
+                info,
+                bytes,
+                matches,
+                text,
+            })?;
         }
+        Ok(())
     }
-    Ok(())
+
+    fn planes(
+        &mut self,
+        method: &'static str,
+        channels: &'static str,
+        order: &'static str,
+        mut generate: impl FnMut(StegoInfo, usize, &mut Vec<u8>),
+    ) -> Result<(), Problem> {
+        for (plane, bits) in [(0, 1), (1, 1), (0, 2)] {
+            for lsb in [false, true] {
+                let info = StegoInfo::new(method, channels, order, plane, bits, lsb);
+                self.project(info, |limit, dest| generate(info, limit, dest))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn coefficients(&mut self, samples: &[u8], channels: &'static str) -> Result<(), Problem> {
+        let order = "component-block-zigzag";
+        self.planes(
+            "jpeg-nonzero-ac-lsb",
+            channels,
+            order,
+            |info, limit, dest| {
+                pack(samples.iter().copied(), info, limit, dest);
+            },
+        )?;
+        if samples.len() >= 128 {
+            for lsb in [false, true] {
+                let info =
+                    StegoInfo::new("jpeg-ac-magnitude-at-least-two", channels, order, 0, 1, lsb);
+                self.project(info, |limit, dest| {
+                    let values = samples.iter().copied().filter(|sample| sample & 0x40 != 0);
+                    pack(values, info, limit, dest);
+                })?;
+                let info =
+                    StegoInfo::new("jpeg-nonzero-ac-signed-parity", channels, order, 0, 1, lsb);
+                self.project(info, |limit, dest| {
+                    let values = samples.iter().map(|sample| (sample & 1) ^ (sample >> 7));
+                    pack(values, info, limit, dest);
+                })?;
+            }
+        }
+        Ok(())
+    }
 }
 
-fn pack(values: impl Iterator<Item = u8>, plane: u8, bits: u8, lsb: bool, output: &mut Vec<u8>) {
+fn align(bytes: &[u8], shift: u8, lsb: bool, output: &mut Vec<u8>) {
     output.clear();
+    output.extend(bytes.windows(2).map(|pair| {
+        if lsb {
+            pair[0] >> shift | pair[1] << (8 - shift)
+        } else {
+            pair[0] << shift | pair[1] >> (8 - shift)
+        }
+    }));
+}
+
+fn pack(values: impl Iterator<Item = u8>, info: StegoInfo, limit: usize, output: &mut Vec<u8>) {
+    output.clear();
+    let bits = info.bits_per_sample;
     let mut byte = 0;
     let mut used = 0;
     let mask = (1 << bits) - 1;
-    for value in values {
-        let value = (value >> plane) & mask;
-        byte = if lsb {
+    for value in values.take(limit.saturating_mul(8 / usize::from(bits))) {
+        let value = (value >> info.bit_plane) & mask;
+        byte = if info.lsb_first {
             byte | (value << used)
         } else {
             (byte << bits) | value

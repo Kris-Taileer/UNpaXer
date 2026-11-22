@@ -5,6 +5,7 @@ use std::str;
 use crate::{Budget, Codec, Problem, Span, invalid, le16, le32, read_at};
 
 pub(crate) const END: &[u8; 4] = b"PK\x05\x06";
+pub(crate) const END_HEADER_LEN: u64 = 22;
 pub(crate) const LOCAL: &[u8; 4] = b"PK\x03\x04";
 const CENTRAL: &[u8; 4] = b"PK\x01\x02";
 const ZIP64_LOCATOR: &[u8; 4] = b"PK\x06\x07";
@@ -40,10 +41,10 @@ impl Archive {
         end_offset: u64,
         budget: &mut Budget,
     ) -> Result<Self, Problem> {
-        let mut end = [0; 22];
+        let mut end = [0; END_HEADER_LEN as usize];
         read_at(input, end_offset, &mut end)?;
         let archive_end = end_offset
-            .checked_add(22 + u64::from(le16(&end, 20)))
+            .checked_add(END_HEADER_LEN + u64::from(le16(&end, 20)))
             .filter(|&end| end <= file_size)
             .ok_or_else(|| invalid("ZIP comment extends beyond input"))?;
         let directory = directory(input, &end, end_offset)?;
@@ -176,6 +177,21 @@ impl Archive {
             },
             damaged_signature: (&local.signature != LOCAL).then_some(local.signature),
         })
+    }
+}
+
+/// Full validation still happens in Archive::probe. This only orders candidate containers.
+pub(crate) fn start_hint(input: &mut File, offset: u64) -> io::Result<u64> {
+    let mut header = [0; END_HEADER_LEN as usize];
+    read_at(input, offset, &mut header)?;
+    match directory(input, &header, offset) {
+        Ok(directory) => Ok(directory
+            .end
+            .checked_sub(directory.size)
+            .and_then(|central| central.checked_sub(directory.offset))
+            .unwrap_or(0)),
+        Err(Problem::Io(error)) => Err(error),
+        Err(_) => Ok(0),
     }
 }
 

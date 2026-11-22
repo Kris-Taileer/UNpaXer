@@ -50,6 +50,7 @@ const fn scan_overlap() -> usize {
 #[derive(Default)]
 pub(crate) struct Candidates {
     pub zip: Vec<u64>,
+    pub zip_short: Vec<u64>,
     pub zip_local: Vec<u64>,
     pub seven: Vec<u64>,
     pub rar: Vec<u64>,
@@ -117,6 +118,11 @@ pub(crate) fn find(
                 if found + width <= carry {
                     continue;
                 }
+                let position = offset - carry as u64 + found as u64;
+                if finder.needle() == zip::END && size - position < zip::END_HEADER_LEN {
+                    result.zip_short.push(position);
+                    continue;
+                }
                 if let Err(Problem::Limited(reason)) = budget.charge_candidate() {
                     result.limited = Some(reason);
                     if offset + count as u64 == size {
@@ -124,7 +130,7 @@ pub(crate) fn find(
                     }
                     break 'scan;
                 }
-                dest.push(offset - carry as u64 + found as u64);
+                dest.push(position);
             }
         }
         if let Err(Problem::Limited(reason)) = find_images(

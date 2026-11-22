@@ -133,6 +133,13 @@ impl Finding {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ContainerCandidate {
+    ZipEnd,
+    Tar,
+    ZipLocal,
+}
+
 struct Engine<'a> {
     directory: &'a Path,
     budget: Budget,
@@ -262,8 +269,8 @@ impl Engine<'_> {
             .as_ref()
             .is_some_and(|exe| matches!(exe.kind, Kind::Elf { .. }));
         let is_executable = executable.is_some();
-        let candidates = scan::find(input, size, &mut self.budget, id == 0, is_elf)?;
-        if let Some(hash) = candidates.sha256 {
+        let mut candidates = scan::find(input, size, &mut self.budget, id == 0, is_elf)?;
+        if let Some(hash) = candidates.sha256.take() {
             self.by_hash.insert(hash.clone(), id);
             self.report.artifacts[id].sha256 = Some(hash);
         }
@@ -276,32 +283,7 @@ impl Engine<'_> {
             self.extract_upx(id, input, size, exe.kind, marker, exe.upx_pe)?;
         }
         let mut covered = BTreeMap::new();
-        let mut zip_ranges = BTreeMap::new();
-        for end in candidates.zip.into_iter().rev() {
-            if self.budget.check_time().is_err() {
-                self.note_limit(id, "time budget");
-                return Ok(());
-            }
-            if contains(&covered, end) {
-                continue;
-            }
-            if let Some((span, complete)) = self.extract_zip(id, input, size, end)? {
-                cover(&mut zip_ranges, span);
-                if complete {
-                    cover(&mut covered, span);
-                }
-            }
-        }
-        for offset in candidates.zip_local {
-            if !contains(&zip_ranges, offset)
-                && let Some((span, verified)) = self.recover_local_zip(id, input, size, offset)?
-            {
-                cover(&mut zip_ranges, span);
-                if verified {
-                    cover(&mut covered, span);
-                }
-            }
-        }
+        self.extract_containers(id, input, size, &candidates, &mut covered)?;
         for (seven, offsets) in [(true, candidates.seven), (false, candidates.rar)] {
             for offset in offsets {
                 if !contains(&covered, offset)
@@ -319,18 +301,6 @@ impl Engine<'_> {
             }
             if !contains(&covered, offset)
                 && let Some(span) = self.extract_wrp(id, input, size, offset, false)?
-            {
-                cover(&mut covered, span);
-            }
-        }
-        for marker in candidates.tar {
-            if self.budget.check_time().is_err() {
-                self.note_limit(id, "time budget");
-                return Ok(());
-            }
-            if let Some(offset) = marker.checked_sub(tar::MAGIC_OFFSET)
-                && !contains(&covered, offset)
-                && let Some(span) = self.extract_tar(id, input, size, offset)?
             {
                 cover(&mut covered, span);
             }
@@ -534,9 +504,8 @@ impl Engine<'_> {
         } else {
             self.budget
                 .charge_candidate()
-                .and_then(|()| self.check_output_count())
                 .and_then(|()| upx::decode(input, size, kind, self.directory, &mut self.budget))
-                .and_then(|output| self.store(id, output).map_err(Problem::from))
+                .and_then(|output| self.store(id, output))
         };
         match result {
             Ok(output) => {
@@ -583,7 +552,6 @@ impl Engine<'_> {
         let recovered = self
             .budget
             .charge_candidate()
-            .and_then(|()| self.check_output_count())
             .and_then(|()| {
                 upx_pe::recover(
                     input,
@@ -627,7 +595,14 @@ impl Engine<'_> {
                 .evidence
                 .push("NRV end marker and loader alignment padding verified");
         }
-        let mapped = self.store(id, raw)?;
+        let mapped = match self.store(id, raw) {
+            Ok(mapped) => mapped,
+            Err(error) => {
+                finding.failed(error)?;
+                self.report.findings.push(finding);
+                return Ok(());
+            }
+        };
         finding.output = Some(mapped);
         finding.status = Status::Partial;
         finding.detail = Some("decoded block contains mapped section data and UPX metadata".into());
@@ -636,7 +611,7 @@ impl Engine<'_> {
         rebuild.span = Some(recovered.span);
         rebuild.intermediate = Some(mapped);
         let entry = recovered.payload.entry_rva;
-        let result = self.check_output_count().and_then(|()| {
+        let result = {
             let packed = self.report.artifacts[id].pe.as_ref().unwrap();
             upx_rebuild::rebuild(
                 input,
@@ -647,7 +622,7 @@ impl Engine<'_> {
                 self.directory,
                 &mut self.budget,
             )
-        });
+        };
         finding.upx_payload = Some(recovered.payload);
         self.report.findings.push(finding);
         match result {
@@ -664,13 +639,17 @@ impl Engine<'_> {
                                     && (entry == 0 || pe.entry_file_offset.is_some())
                             }) =>
                     {
-                        let output = self.store(id, restored.output)?;
-                        self.report.artifacts[output].pe = exe.pe;
-                        rebuild.output = Some(output);
-                        rebuild.pe_fixups = Some(restored.fixups);
-                        rebuild.evidence.push(
-                            "rebuilt PE headers, raw section ranges and entry point validated",
-                        );
+                        match self.store(id, restored.output) {
+                            Ok(output) => {
+                                self.report.artifacts[output].pe = exe.pe;
+                                rebuild.output = Some(output);
+                                rebuild.pe_fixups = Some(restored.fixups);
+                                rebuild.evidence.push(
+                                    "rebuilt PE headers, raw section ranges and entry point validated",
+                                );
+                            }
+                            Err(error) => rebuild.failed(error)?,
+                        }
                     }
                     Ok(_) => rebuild.failed(invalid("rebuilt image is not a compatible PE"))?,
                     Err(error) => rebuild.failed(error)?,
@@ -749,6 +728,80 @@ impl Engine<'_> {
         Ok(span)
     }
 
+    fn extract_containers(
+        &mut self,
+        id: usize,
+        input: &mut File,
+        size: u64,
+        candidates: &scan::Candidates,
+        covered: &mut BTreeMap<u64, u64>,
+    ) -> io::Result<()> {
+        use std::cmp::Reverse;
+
+        // Start offsets let outer containers claim ranges before embedded records are visited.
+        let mut jobs = Vec::new();
+        for &end in &candidates.zip {
+            if self.budget.check_time().is_err() {
+                self.note_limit(id, "time budget");
+                return Ok(());
+            }
+            jobs.push((
+                zip::start_hint(input, end)?,
+                ContainerCandidate::ZipEnd,
+                Reverse(end),
+            ));
+        }
+        jobs.extend(
+            candidates
+                .zip_local
+                .iter()
+                .map(|&offset| (offset, ContainerCandidate::ZipLocal, Reverse(offset))),
+        );
+        jobs.extend(candidates.tar.iter().filter_map(|&offset| {
+            let start = offset.checked_sub(tar::MAGIC_OFFSET)?;
+            Some((start, ContainerCandidate::Tar, Reverse(start)))
+        }));
+        jobs.sort_unstable();
+
+        // A readable ZIP directory takes precedence over recovery from its local records.
+        // Even a partially unpacked archive keeps that relationship.
+        let mut recognized_zip = BTreeMap::new();
+        for (start, kind, Reverse(marker)) in jobs {
+            if self.budget.check_time().is_err() {
+                self.note_limit(id, "time budget");
+                return Ok(());
+            }
+            if contains(covered, start) && contains(covered, marker) {
+                continue;
+            }
+            let zip = match kind {
+                ContainerCandidate::ZipEnd => self.extract_zip(id, input, size, marker)?,
+                ContainerCandidate::ZipLocal if !contains(&recognized_zip, start) => {
+                    self.recover_local_zip(id, input, size, start)?
+                }
+                ContainerCandidate::Tar => {
+                    self.extract_tar(id, input, size, start, covered)?;
+                    continue;
+                }
+                ContainerCandidate::ZipLocal => continue,
+            };
+            if let Some((span, complete)) = zip {
+                cover(&mut recognized_zip, span);
+                if complete {
+                    cover(covered, span);
+                }
+            }
+        }
+        for &offset in &candidates.zip_short {
+            if !contains(covered, offset) {
+                let mut finding = Finding::new(id, "zip", offset);
+                finding.failed(invalid("truncated ZIP end record"))?;
+                self.report.findings.push(finding);
+            }
+        }
+        Ok(())
+    }
+
     fn extract_zip(
         &mut self,
         id: usize,
@@ -772,6 +825,17 @@ impl Engine<'_> {
             .push("consistent ZIP end record and central directory");
         let container = self.report.findings.len();
         self.report.findings.push(finding);
+        let comment_start = end + zip::END_HEADER_LEN;
+        let archive_end = archive.span.offset + archive.span.length;
+        if comment_start < archive_end {
+            let mut comment = Finding::new(id, "zip-comment", comment_start);
+            comment.container_offset = Some(archive.span.offset);
+            comment.span = Some(Span {
+                offset: comment_start,
+                length: archive_end - comment_start,
+            });
+            self.report.findings.push(comment);
+        }
 
         let mut complete = true;
         for entry in &archive.entries {
@@ -795,7 +859,11 @@ impl Engine<'_> {
         if !complete {
             self.report.findings[container].status = Status::Partial;
         }
-        Ok(Some((archive.span, complete)))
+        let body = Span {
+            offset: archive.span.offset,
+            length: comment_start - archive.span.offset,
+        };
+        Ok(Some((body, complete)))
     }
 
     fn extract_entry(
@@ -1025,18 +1093,21 @@ impl Engine<'_> {
             let result = if entry.encrypted {
                 Err(Problem::Unsupported("encrypted archive entry".into()))
             } else if entry.regular {
-                self.check_output_count().and_then(|()| {
-                    let decoded = codec::capture(self.directory, &mut self.budget, entry.size, |buffer| reader.read(buffer))?;
+                (|| {
+                    let decoded =
+                        codec::capture(self.directory, &mut self.budget, entry.size, |buffer| {
+                            reader.read(buffer)
+                        })?;
                     finding.output = Some(self.store(id, decoded)?);
                     finding.evidence.push("libarchive finished decoding the entry and checked available integrity data");
                     Ok(())
-                })
+                })()
             } else {
                 finding.evidence.push("archive metadata entry");
                 Ok(())
             };
             if let Err(error) = result {
-                let stop = matches!(error, Problem::Limited(_));
+                let stop = matches!(error, Problem::Limited(reason) if reason != "output file count budget");
                 finding.failed(error)?;
                 complete = false;
                 if stop {
@@ -1100,7 +1171,7 @@ impl Engine<'_> {
                         finding.output = Some(output);
                         span = Some(consumed);
                     }
-                    Err(error) => finding.failed(error.into())?,
+                    Err(error) => finding.failed(error)?,
                 }
             }
             Err(error) => finding.failed(error)?,
@@ -1115,14 +1186,15 @@ impl Engine<'_> {
         input: &mut File,
         size: u64,
         offset: u64,
-    ) -> io::Result<Option<Span>> {
+        covered: &mut BTreeMap<u64, u64>,
+    ) -> io::Result<()> {
         let mut finding = Finding::new(id, "tar", offset);
         let archive = match tar::Archive::probe(input, size, offset, &mut self.budget) {
             Ok(archive) => archive,
             Err(error) => {
                 finding.failed(error)?;
                 self.report.findings.push(finding);
-                return Ok(None);
+                return Ok(());
             }
         };
         finding.span = Some(archive.span);
@@ -1132,6 +1204,14 @@ impl Engine<'_> {
         let container = self.report.findings.len();
         self.report.findings.push(finding);
         for entry in archive.entries {
+            // The signature scan also finds each member header as a potential TAR start.
+            cover(
+                covered,
+                Span {
+                    offset: entry.offset,
+                    length: 1,
+                },
+            );
             let mut finding = Finding::new(id, "tar-entry", entry.offset);
             finding.name = Some(entry.name);
             finding.container_offset = Some(offset);
@@ -1161,6 +1241,9 @@ impl Engine<'_> {
                 finding.failed(error)?;
                 self.report.findings[container].status = Status::Partial;
             }
+            if finding.output.is_some() && entry.data.length != 0 {
+                cover(covered, entry.data);
+            }
             self.report.findings.push(finding);
             if self.budget.check_time().is_err() {
                 self.note_limit(id, "time budget");
@@ -1168,7 +1251,7 @@ impl Engine<'_> {
                 break;
             }
         }
-        Ok(Some(archive.span))
+        Ok(())
     }
 
     fn extract_image(
@@ -1248,62 +1331,71 @@ impl Engine<'_> {
             };
             let mut emitted = std::collections::HashSet::new();
             let mut hints = std::collections::HashSet::new();
-            stego::views(&carrier, |mut transform, view| {
-                stego::charge_view(&mut self.budget, view)?;
-                let candidates = stego::signatures(view);
-                for (offset, payload) in candidates {
-                    self.budget.charge_candidate()?;
-                    let candidate = &view[offset..];
-                    match self.validate_stego(candidate, payload) {
-                        Ok((length, extension)) => {
-                            let output = self.emit_bytes(id, &candidate[..length], extension)?;
-                            if emitted.insert(output) {
+            stego::views(
+                &carrier,
+                |stego::View {
+                     info: mut transform,
+                     bytes: view,
+                     matches,
+                     text,
+                 }| {
+                    stego::charge_view(&mut self.budget, view)?;
+                    for (offset, payload) in matches {
+                        self.budget.charge_candidate()?;
+                        let candidate = &view[offset..];
+                        match self.validate_stego(candidate, payload) {
+                            Ok((length, extension)) => {
+                                let output =
+                                    self.emit_bytes(id, &candidate[..length], extension)?;
+                                if emitted.insert(output) {
+                                    transform.derived_offset = Some(offset);
+                                    let mut finding =
+                                        Finding::new(id, "stego-payload", span.offset);
+                                    finding.span = Some(span);
+                                    finding.name = Some(payload.name().into());
+                                    finding.output = Some(output);
+                                    finding.stego = Some(transform);
+                                    finding.evidence.push(
+                                        "payload structure validated in derived sample bytes",
+                                    );
+                                    self.report.findings.push(finding);
+                                }
+                            }
+                            Err(Problem::Invalid(_) | Problem::Unsupported(_))
+                                if offset == 0
+                                    && !matches!(payload, stego::Payload::Zlib)
+                                    && hints.len() < 8
+                                    && hints.insert(payload.name().to_string()) =>
+                            {
                                 transform.derived_offset = Some(offset);
-                                let mut finding = Finding::new(id, "stego-payload", span.offset);
-                                finding.span = Some(span);
+                                let mut finding = self.stego_hint(id, span, transform);
                                 finding.name = Some(payload.name().into());
-                                finding.output = Some(output);
-                                finding.stego = Some(transform);
-                                finding
-                                    .evidence
-                                    .push("payload structure validated in derived sample bytes");
+                                finding.detail = Some(
+                                    "signature in derived bytes without a validated payload".into(),
+                                );
                                 self.report.findings.push(finding);
                             }
+                            Err(Problem::Invalid(_) | Problem::Unsupported(_)) => (),
+                            Err(Problem::Io(error))
+                                if error.kind() == io::ErrorKind::UnexpectedEof => {}
+                            Err(error) => return Err(error),
                         }
-                        Err(Problem::Invalid(_) | Problem::Unsupported(_))
-                            if offset == 0
-                                && !matches!(payload, stego::Payload::Zlib)
-                                && hints.len() < 8
-                                && hints.insert(payload.name().to_string()) =>
-                        {
-                            transform.derived_offset = Some(offset);
-                            let mut finding = self.stego_hint(id, span, transform);
-                            finding.name = Some(payload.name().into());
-                            finding.detail = Some(
-                                "signature in derived bytes without a validated payload".into(),
-                            );
-                            self.report.findings.push(finding);
-                        }
-                        Err(Problem::Invalid(_) | Problem::Unsupported(_)) => (),
-                        Err(Problem::Io(error)) if error.kind() == io::ErrorKind::UnexpectedEof => {
-                        }
-                        Err(error) => return Err(error),
                     }
-                }
-                if hints.len() < 8
-                    && let Some(text) = stego::text_hint(view)
-                    && hints.insert(text.clone())
-                {
-                    transform.derived_offset = Some(0);
-                    let mut finding = self.stego_hint(id, span, transform);
-                    finding.detail = Some(text);
-                    finding
-                        .evidence
-                        .push("printable text prefix in derived sample bytes");
-                    self.report.findings.push(finding);
-                }
-                Ok(())
-            })
+                    if hints.len() < 8
+                        && let Some(text) = text
+                        && hints.insert(text.clone())
+                    {
+                        transform.derived_offset = Some(0);
+                        let mut finding = self.stego_hint(id, span, transform);
+                        finding.detail = Some(text);
+                        finding
+                            .evidence
+                            .push("printable text prefix in derived sample bytes");
+                        self.report.findings.push(finding);
+                    }
+                    Ok(())
+                },
+            )
         })();
         if let Err(error) = result {
             let mut finding = Finding::new(id, "stego", span.offset);
@@ -1509,7 +1601,6 @@ impl Engine<'_> {
     }
 
     fn emit_bytes(&mut self, id: usize, bytes: &[u8], extension: &str) -> Result<usize, Problem> {
-        self.check_output_count()?;
         let mut reader = io::Cursor::new(bytes);
         let output = codec::capture(
             self.directory,
@@ -1517,7 +1608,7 @@ impl Engine<'_> {
             Some(bytes.len() as u64),
             |buffer| Ok(reader.read(buffer)?),
         )?;
-        Ok(self.store_with_extension(id, output, extension)?)
+        self.store_with_extension(id, output, extension)
     }
 
     fn decode(
@@ -1527,7 +1618,9 @@ impl Engine<'_> {
         codec: Codec,
         expected_size: Option<u64>,
     ) -> Result<Decoded, Problem> {
-        self.check_output_count()?;
+        if self.report.limits.max_outputs == 0 {
+            self.check_output_count()?;
+        }
         codec::decode(
             input,
             span,
@@ -1557,10 +1650,10 @@ impl Engine<'_> {
         }
         self.check_output_count()?;
         let output = codec::write_output(bytes, self.directory, &self.budget, Some(sha256))?;
-        Ok(self.store(parent, output)?)
+        self.store(parent, output)
     }
 
-    fn store(&mut self, parent: usize, decoded: Output) -> io::Result<usize> {
+    fn store(&mut self, parent: usize, decoded: Output) -> Result<usize, Problem> {
         self.store_with_extension(parent, decoded, "bin")
     }
 
@@ -1569,10 +1662,11 @@ impl Engine<'_> {
         parent: usize,
         decoded: Output,
         extension: &str,
-    ) -> io::Result<usize> {
+    ) -> Result<usize, Problem> {
         if let Some(&id) = self.by_hash.get(&decoded.sha256) {
             return Ok(id);
         }
+        self.check_output_count()?;
         let id = self.report.artifacts.len();
         let name = format!("{id:06}.{extension}");
         decoded

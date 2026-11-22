@@ -225,7 +225,11 @@ fn decodes_bzip2_and_zstd_zip_members() {
 #[test]
 fn safe_output_names_and_content_dedup_keep_both_origins() {
     let (archive, _) = zip(&[(b"../../outside", PAYLOAD, 0), (b"/etc/test", PAYLOAD, 8)]);
-    let (work, report) = analyze(&archive, Limits::default());
+    let limits = Limits {
+        max_outputs: 1,
+        ..Limits::default()
+    };
+    let (work, report) = analyze(&archive, limits);
     assert_eq!(report.artifacts.len(), 2);
     assert_eq!(artifact(&work, &report, 1), PAYLOAD);
     let entries: Vec<_> = report
@@ -235,7 +239,80 @@ fn safe_output_names_and_content_dedup_keep_both_origins() {
         .collect();
     assert_eq!(entries.len(), 2);
     assert!(entries.iter().all(|entry| entry.output == Some(1)));
+    assert!(entries.iter().all(|entry| entry.status == Status::Complete));
     assert_eq!(fs::read_dir(work.path().join("out")).unwrap().count(), 2);
+}
+
+#[test]
+fn zip_comment_is_a_readable_range_for_other_detectors() {
+    let (mut archive, _) = zip(&[(b"note.txt", PAYLOAD, 8)]);
+    let image = png(1, 1, &zlib(&[0, 0, 0, 0]));
+    let offset = archive.len();
+    archive[offset - 2..].copy_from_slice(&(image.len() as u16).to_le_bytes());
+    archive.extend(&image);
+    let (work, report) = analyze(&archive, Limits::default());
+    let comment = finding(&report, "zip-comment");
+    let carved = finding(&report, "png");
+    let span = Span {
+        offset: offset as u64,
+        length: image.len() as u64,
+    };
+    assert_eq!(comment.span, Some(span));
+    assert_eq!(comment.container_offset, Some(0));
+    assert_eq!(carved.span, Some(span));
+    assert_eq!(artifact(&work, &report, carved.output.unwrap()), image);
+}
+
+#[test]
+fn stored_containers_recurse_from_the_outer_member_once() {
+    let (inner_zip, _) = zip(&[(b"note.txt", PAYLOAD, 8)]);
+    let inner_tar = tar(b"note.txt", PAYLOAD);
+    for (input, inner, format) in [
+        (tar(b"embedded.zip", &inner_zip), inner_zip, "zip-entry"),
+        (
+            zip(&[(b"embedded.tar", &inner_tar, 0)]).0,
+            inner_tar,
+            "tar-entry",
+        ),
+    ] {
+        let (work, report) = analyze(&input, Limits::default());
+        assert_eq!(artifact(&work, &report, 1), inner);
+        assert_eq!(artifact(&work, &report, 2), PAYLOAD);
+        assert_eq!(report.artifacts[2].depth, 2);
+        let entries = report
+            .findings
+            .iter()
+            .filter(|f| f.format == format)
+            .collect::<Vec<_>>();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].source, 1);
+        assert_eq!(report.decoded_bytes, (inner.len() + PAYLOAD.len()) as u64);
+
+        let (_, report) = analyze(
+            &input,
+            Limits {
+                max_depth: 1,
+                ..Limits::default()
+            },
+        );
+        assert_eq!(report.artifacts.len(), 2);
+        assert!(report.findings.iter().all(|f| f.format != format));
+    }
+}
+
+#[test]
+fn incomplete_zip_marker_leaves_the_candidate_budget_for_gzip() {
+    let mut input = gzip(PAYLOAD);
+    input.extend_from_slice(b"PK\x05\x06");
+    let (work, report) = analyze(
+        &input,
+        Limits {
+            max_candidates: 1,
+            ..Limits::default()
+        },
+    );
+    assert_eq!(artifact(&work, &report, 1), PAYLOAD);
+    assert!(report.findings.iter().all(|f| f.status != Status::Limited));
 }
 
 #[test]
@@ -475,6 +552,14 @@ fn validates_lsb_payloads_and_keeps_text_hints_out_of_artifacts() {
         Some(std::str::from_utf8(text).unwrap())
     );
     assert_eq!(report.artifacts.len(), 1);
+}
+
+#[test]
+fn clean_stego_projections_only_scan_prefixes() {
+    let input = png(256, 256, &zlib(&vec![0; 256 * (1 + 3 * 256)]));
+    let (_, report) = analyze_stego(&input);
+    assert_eq!(report.artifacts.len(), 1);
+    assert!(report.scanned_bytes < input.len() as u64 + 60_000);
 }
 
 #[test]
@@ -1013,6 +1098,21 @@ fn zip(entries: &[(&[u8], &[u8], u16)]) -> (Vec<u8>, usize) {
     local.extend(central);
     local.extend(end);
     (local, index)
+}
+
+fn tar(name: &[u8], payload: &[u8]) -> Vec<u8> {
+    let mut header = [0; 512];
+    header[..name.len()].copy_from_slice(name);
+    header[124..136].copy_from_slice(format!("{:011o}\0", payload.len()).as_bytes());
+    header[148..156].fill(b' ');
+    header[156] = b'0';
+    header[257..265].copy_from_slice(b"ustar\x0000");
+    let checksum: u32 = header.iter().map(|&byte| u32::from(byte)).sum();
+    header[148..156].copy_from_slice(format!("{checksum:06o}\0 ").as_bytes());
+    let mut archive = header.to_vec();
+    archive.extend(payload);
+    archive.resize(archive.len().next_multiple_of(512) + 1024, 0);
+    archive
 }
 
 fn put16(bytes: &mut [u8], offset: usize, value: u16) {
