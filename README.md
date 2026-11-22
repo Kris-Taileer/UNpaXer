@@ -13,7 +13,7 @@ target/release/unpaxer sample.bin -o extracted
 
 Use a new output directory. Extracted files are numbered. The accompanying `report.json` records byte ranges, SHA-256 hashes, repairs, and which layer produced each file.
 
-## What it handles
+## What it handles (Right now, tool still developing)
 
 - ZIP and ZIP64, including recovery from missing central directories, plus TAR, 7z, and RAR4/RAR5. The 7z and RAR input limit is 64 MiB.
 - gzip, zlib, XZ, bzip2, Zstd, LZ4, WRP1, and hex dumps.
