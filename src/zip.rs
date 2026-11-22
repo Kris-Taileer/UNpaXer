@@ -2,12 +2,13 @@ use std::fs::File;
 use std::io::{self, Read, Seek};
 use std::str;
 
-use crate::{Budget, Problem, Span, invalid, le16, le32, read_at};
+use crate::{Budget, Codec, Problem, Span, invalid, le16, le32, read_at};
 
 pub(crate) const END: &[u8; 4] = b"PK\x05\x06";
 pub(crate) const LOCAL: &[u8; 4] = b"PK\x03\x04";
 const CENTRAL: &[u8; 4] = b"PK\x01\x02";
 const ZIP64_LOCATOR: &[u8; 4] = b"PK\x06\x07";
+const ZIP64_END: &[u8; 4] = b"PK\x06\x06";
 
 pub(crate) struct Archive {
     pub span: Span,
@@ -45,45 +46,39 @@ impl Archive {
             .checked_add(22 + u64::from(le16(&end, 20)))
             .filter(|&end| end <= file_size)
             .ok_or_else(|| invalid("ZIP comment extends beyond input"))?;
-        let count = le16(&end, 10);
-        let size = le32(&end, 12);
-        let relative_offset = le32(&end, 16);
-        if end_offset >= 20 {
-            let mut locator = [0; 4];
-            read_at(input, end_offset - 20, &mut locator)?;
-            if &locator == ZIP64_LOCATOR {
-                return Err(Problem::Unsupported("ZIP64".into()));
-            }
-        }
-        if count == u16::MAX || size == u32::MAX || relative_offset == u32::MAX {
-            return Err(Problem::Unsupported("ZIP64".into()));
-        }
-        if le16(&end, 4) != 0 || le16(&end, 6) != 0 || le16(&end, 8) != count {
-            return Err(Problem::Unsupported("multi-disk ZIP".into()));
-        }
-        let central_offset = end_offset
-            .checked_sub(u64::from(size))
+        let directory = directory(input, &end, end_offset)?;
+        let central_offset = directory
+            .end
+            .checked_sub(directory.size)
             .ok_or_else(|| invalid("ZIP central directory starts before input"))?;
         let origin = central_offset
-            .checked_sub(u64::from(relative_offset))
+            .checked_sub(directory.offset)
             .ok_or_else(|| invalid("invalid ZIP central directory offset"))?;
-        if u64::from(count) * 46 > u64::from(size) {
+        if directory
+            .origin
+            .is_some_and(|from_locator| from_locator != origin)
+        {
+            return Err(invalid(
+                "inconsistent ZIP64 locator and central directory offsets",
+            ));
+        }
+        if directory.count > directory.size / 46 {
             return Err(invalid("ZIP central directory is too short"));
         }
 
         // The central directory duplicates the metadata used to verify each local record.
         let mut entries = Vec::new();
         let mut first_header = central_offset;
-        if count == 0 && (size != 0 || relative_offset != 0) {
+        if directory.count == 0 && (directory.size != 0 || directory.offset != 0) {
             return Err(invalid("inconsistent empty ZIP directory"));
         }
         input.seek(io::SeekFrom::Start(central_offset))?;
         let mut next = central_offset;
-        for _ in 0..count {
+        for _ in 0..directory.count {
             budget.check_time()?;
             budget.charge_entry()?;
             let mut info = [0; 46];
-            if end_offset - next < info.len() as u64 {
+            if directory.end - next < info.len() as u64 {
                 return Err(invalid("truncated ZIP directory entry"));
             }
             input.read_exact(&mut info)?;
@@ -93,30 +88,29 @@ impl Archive {
             let name_size = usize::from(le16(&info, 28));
             let extra_size = u64::from(le16(&info, 30));
             let comment_size = u64::from(le16(&info, 32));
-            let compressed = le32(&info, 20);
-            let size = le32(&info, 24);
-            let local = le32(&info, 42);
-            if [compressed, size, local].contains(&u32::MAX) {
-                return Err(Problem::Unsupported("ZIP64 entry".into()));
-            }
             if le16(&info, 34) != 0 {
                 return Err(Problem::Unsupported("multi-disk ZIP entry".into()));
             }
             let record_len = 46 + name_size as u64 + extra_size + comment_size;
-            if record_len > end_offset - next || name_size == 0 {
+            if record_len > directory.end - next || name_size == 0 {
                 return Err(invalid("invalid ZIP directory field lengths"));
             }
             if name_size > 4096 {
                 return Err(Problem::Limited("ZIP filename length"));
             }
-            let header_offset = origin + u64::from(local);
-            if header_offset >= central_offset {
-                return Err(invalid("ZIP local header starts outside its data area"));
-            }
             next += record_len;
-            first_header = first_header.min(header_offset);
             let mut raw_name = vec![0; name_size];
             input.read_exact(&mut raw_name)?;
+            let [size, compressed, local] = resolve_large_fields(
+                input,
+                extra_size as usize,
+                [le32(&info, 24), le32(&info, 20), le32(&info, 42)],
+            )?;
+            let header_offset = origin
+                .checked_add(local)
+                .filter(|&offset| offset < central_offset)
+                .ok_or_else(|| invalid("ZIP local header starts outside its data area"))?;
+            first_header = first_header.min(header_offset);
             let flags = le16(&info, 8);
             if flags & (1 << 11) != 0 && str::from_utf8(&raw_name).is_err() {
                 return Err(invalid("ZIP entry has an invalid UTF-8 filename"));
@@ -125,8 +119,8 @@ impl Archive {
             entries.push(Entry {
                 name: String::from_utf8_lossy(&raw_name).into_owned(),
                 method: le16(&info, 10),
-                size: u64::from(size),
-                compressed: u64::from(compressed),
+                size,
+                compressed,
                 crc: le32(&info, 16),
                 header_offset,
                 directory,
@@ -135,7 +129,7 @@ impl Archive {
             });
             input.seek(io::SeekFrom::Start(next))?;
         }
-        if next != end_offset {
+        if next != directory.end {
             return Err(invalid(
                 "unexpected records follow the ZIP central directory",
             ));
@@ -151,65 +145,254 @@ impl Archive {
     }
 
     pub fn member(&self, input: &mut File, entry: &Entry) -> Result<Member, Problem> {
-        if entry.flags & (1 | 1 << 6 | 1 << 13) != 0 {
-            return Err(Problem::Unsupported("encrypted ZIP entry".into()));
-        }
-        if !matches!(entry.method, 0 | 8) {
-            return Err(Problem::Unsupported(format!(
-                "ZIP compression method {}",
-                entry.method
-            )));
-        }
-        if entry.flags & !((1 << 1) | (1 << 2) | (1 << 3) | (1 << 11)) != 0 {
-            return Err(Problem::Unsupported(format!(
-                "ZIP entry flags 0x{:04x}",
-                entry.flags
-            )));
-        }
-        let mut header = [0; 30];
-        if self.central_offset - entry.header_offset < header.len() as u64 {
-            return Err(invalid("truncated ZIP local header"));
-        }
-        read_at(input, entry.header_offset, &mut header)?;
-        let name_size = usize::from(le16(&header, 26));
-        let extra_size = u64::from(le16(&header, 28));
-        let header_size = 30 + name_size as u64 + extra_size;
-        if name_size != entry.raw_name.len()
-            || header_size > self.central_offset - entry.header_offset
-            || le16(&header, 6) != entry.flags
-            || le16(&header, 8) != entry.method
+        let local = Local::read(input, entry.header_offset, self.central_offset)?;
+        if local.name != entry.raw_name
+            || local.flags != entry.flags
+            || local.method != entry.method
         {
             return Err(invalid("ZIP local and central headers disagree"));
         }
         let descriptor = entry.flags & 8 != 0;
         for (local, expected) in [
-            (le32(&header, 14), u64::from(entry.crc)),
-            (le32(&header, 18), entry.compressed),
-            (le32(&header, 22), entry.size),
+            (u64::from(local.crc), u64::from(entry.crc)),
+            (local.compressed, entry.compressed),
+            (local.size, entry.size),
         ] {
-            if !(u64::from(local) == expected || (descriptor && local == 0)) {
+            if !(local == expected || (descriptor && local == 0)) {
                 return Err(invalid(
                     "ZIP local sizes or CRC disagree with the directory",
                 ));
             }
         }
-        let mut name = vec![0; name_size];
-        input.read_exact(&mut name)?;
-        if name != entry.raw_name {
-            return Err(invalid("ZIP local filename disagrees with the directory"));
-        }
-        let offset = entry.header_offset + header_size;
-        if entry.compressed > self.central_offset - offset
+        if entry.compressed > self.central_offset - local.data
             || (entry.method == 0 && entry.size != entry.compressed)
         {
             return Err(invalid("invalid ZIP compressed data range"));
         }
         Ok(Member {
             data: Span {
-                offset,
+                offset: local.data,
                 length: entry.compressed,
             },
-            damaged_signature: (&header[..4] != LOCAL).then(|| header[..4].try_into().unwrap()),
+            damaged_signature: (&local.signature != LOCAL).then_some(local.signature),
         })
     }
+}
+
+struct Directory {
+    count: u64,
+    size: u64,
+    offset: u64,
+    end: u64,
+    origin: Option<u64>,
+}
+
+fn directory(input: &mut File, end: &[u8; 22], end_offset: u64) -> Result<Directory, Problem> {
+    let disks = [le16(end, 4), le16(end, 6)];
+    let counts = [le16(end, 8), le16(end, 10)];
+    let size = le32(end, 12);
+    let offset = le32(end, 16);
+    if let Some(locator_offset) = end_offset.checked_sub(20) {
+        let mut locator = [0; 20];
+        read_at(input, locator_offset, &mut locator)?;
+        if &locator[..4] == ZIP64_LOCATOR {
+            if le32(&locator, 4) != 0
+                || le32(&locator, 16) != 1
+                || disks.iter().any(|&disk| disk != 0 && disk != u16::MAX)
+            {
+                return Err(Problem::Unsupported("multi-disk ZIP64".into()));
+            }
+            let record_offset = locator_offset
+                .checked_sub(56)
+                .ok_or_else(|| invalid("missing ZIP64 end record"))?;
+            let mut record = [0; 56];
+            read_at(input, record_offset, &mut record)?;
+            if &record[..4] != ZIP64_END || le64(&record, 4) != 44 {
+                return Err(Problem::Unsupported(
+                    "ZIP64 locator without a fixed-size end record".into(),
+                ));
+            }
+            let large_count = le64(&record, 32);
+            let large_size = le64(&record, 40);
+            let large_offset = le64(&record, 48);
+            if le32(&record, 16) != 0 || le32(&record, 20) != 0 || le64(&record, 24) != large_count
+            {
+                return Err(Problem::Unsupported("multi-disk ZIP64".into()));
+            }
+            if counts
+                .iter()
+                .any(|&count| count != u16::MAX && u64::from(count) != large_count)
+                || (size != u32::MAX && u64::from(size) != large_size)
+                || (offset != u32::MAX && u64::from(offset) != large_offset)
+            {
+                return Err(invalid("ZIP64 and classic end records disagree"));
+            }
+            let origin = record_offset
+                .checked_sub(le64(&locator, 8))
+                .ok_or_else(|| invalid("ZIP64 locator points outside input"))?;
+            return Ok(Directory {
+                count: large_count,
+                size: large_size,
+                offset: large_offset,
+                end: record_offset,
+                origin: Some(origin),
+            });
+        }
+    }
+    if disks != [0, 0] || counts[0] != counts[1] {
+        return Err(Problem::Unsupported("multi-disk ZIP".into()));
+    }
+    if counts[1] == u16::MAX || size == u32::MAX || offset == u32::MAX {
+        return Err(invalid("ZIP64 end record or locator missing"));
+    }
+    Ok(Directory {
+        count: u64::from(counts[1]),
+        size: u64::from(size),
+        offset: u64::from(offset),
+        end: end_offset,
+        origin: None,
+    })
+}
+
+struct Local {
+    signature: [u8; 4],
+    flags: u16,
+    method: u16,
+    crc: u32,
+    size: u64,
+    compressed: u64,
+    name: Vec<u8>,
+    data: u64,
+}
+
+impl Local {
+    fn read(input: &mut File, offset: u64, end: u64) -> Result<Self, Problem> {
+        let mut header = [0; 30];
+        if end - offset < header.len() as u64 {
+            return Err(invalid("truncated ZIP local header"));
+        }
+        read_at(input, offset, &mut header)?;
+        let name_size = usize::from(le16(&header, 26));
+        let extra_size = usize::from(le16(&header, 28));
+        let length = (header.len() + name_size + extra_size) as u64;
+        if name_size == 0 || length > end - offset {
+            return Err(invalid("invalid ZIP local field lengths"));
+        }
+        if name_size > 4096 {
+            return Err(Problem::Limited("ZIP filename length"));
+        }
+        let mut name = vec![0; name_size];
+        input.read_exact(&mut name)?;
+        let [size, compressed] =
+            resolve_large_fields(input, extra_size, [le32(&header, 22), le32(&header, 18)])?;
+        let flags = le16(&header, 6);
+        if flags & (1 << 11) != 0 && str::from_utf8(&name).is_err() {
+            return Err(invalid("ZIP entry has an invalid UTF-8 filename"));
+        }
+        Ok(Self {
+            signature: header[..4].try_into().unwrap(),
+            flags,
+            method: le16(&header, 8),
+            crc: le32(&header, 14),
+            size,
+            compressed,
+            name,
+            data: offset + length,
+        })
+    }
+}
+
+impl Entry {
+    pub fn codec(&self) -> Result<Codec, Problem> {
+        if self.flags & (1 | 1 << 6 | 1 << 13) != 0 {
+            return Err(Problem::Unsupported("encrypted ZIP entry".into()));
+        }
+        if self.flags & !((1 << 1) | (1 << 2) | (1 << 3) | (1 << 11)) != 0 {
+            return Err(Problem::Unsupported(format!(
+                "ZIP entry flags 0x{:04x}",
+                self.flags
+            )));
+        }
+        match self.method {
+            0 => Ok(Codec::Stored),
+            8 => Ok(Codec::Deflate),
+            12 => Ok(Codec::Bzip2),
+            20 | 93 => Ok(Codec::Zstd),
+            method => Err(Problem::Unsupported(format!(
+                "ZIP compression method {method}"
+            ))),
+        }
+    }
+
+    pub fn recover_local(input: &mut File, offset: u64, end: u64) -> Result<(Self, Span), Problem> {
+        let local = Local::read(input, offset, end)?;
+        if &local.signature != LOCAL {
+            return Err(invalid("invalid ZIP local signature"));
+        }
+        if local.flags & 8 != 0 {
+            return Err(Problem::Unsupported(
+                "ZIP data descriptor without a central directory".into(),
+            ));
+        }
+        if local.compressed > end - local.data
+            || (local.method == 0 && local.size != local.compressed)
+        {
+            return Err(invalid("invalid ZIP local compressed data range"));
+        }
+        Ok((
+            Self {
+                name: String::from_utf8_lossy(&local.name).into_owned(),
+                method: local.method,
+                size: local.size,
+                compressed: local.compressed,
+                crc: local.crc,
+                header_offset: offset,
+                directory: local.name.ends_with(b"/") && local.size == 0 && local.compressed == 0,
+                raw_name: local.name,
+                flags: local.flags,
+            },
+            Span {
+                offset: local.data,
+                length: local.compressed,
+            },
+        ))
+    }
+}
+
+fn resolve_large_fields<const N: usize>(
+    input: &mut File,
+    extra_size: usize,
+    fields: [u32; N],
+) -> Result<[u64; N], Problem> {
+    let mut values = fields.map(u64::from);
+    if !fields.contains(&u32::MAX) {
+        return Ok(values);
+    }
+    let mut extra = vec![0; extra_size];
+    input.read_exact(&mut extra)?;
+    let mut extra = extra.as_slice();
+    while extra.len() >= 4 {
+        let length = usize::from(le16(extra, 2));
+        let data = extra
+            .get(4..4 + length)
+            .ok_or_else(|| invalid("truncated ZIP extra field"))?;
+        if le16(extra, 0) == 1 {
+            let mut large = data.as_chunks::<8>().0.iter();
+            for (field, value) in fields.into_iter().zip(&mut values) {
+                if field == u32::MAX {
+                    let bytes = large
+                        .next()
+                        .ok_or_else(|| invalid("missing ZIP64 extra field value"))?;
+                    *value = u64::from_le_bytes(*bytes);
+                }
+            }
+            return Ok(values);
+        }
+        extra = &extra[4 + length..];
+    }
+    Err(invalid("missing ZIP64 extra field"))
+}
+
+fn le64(buffer: &[u8], offset: usize) -> u64 {
+    u64::from_le_bytes(buffer[offset..offset + 8].try_into().unwrap())
 }

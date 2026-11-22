@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
-use unpaxer::{Limits, run};
+use unpaxer::{Limits, Options, run_with_options};
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -18,6 +18,10 @@ struct Args {
     /// Also print the complete JSON report to standard output
     #[arg(long)]
     json: bool,
+
+    /// Use built-in parsers and decoders exclusively
+    #[arg(long)]
+    native_only: bool,
 
     /// Maximum number of transformations from the original input
     #[arg(long, default_value_t = Limits::default().max_depth)]
@@ -68,7 +72,14 @@ fn execute(args: Args) -> io::Result<()> {
         max_candidates: args.max_candidates,
         max_seconds: args.max_seconds,
     };
-    let report = run(&args.input, &args.output, limits)?;
+    let report = run_with_options(
+        &args.input,
+        &args.output,
+        limits,
+        Options {
+            native_only: args.native_only,
+        },
+    )?;
     let mut stdout = io::BufWriter::new(io::stdout().lock());
     if args.json {
         serde_json::to_writer_pretty(&mut stdout, &report)?;
@@ -104,6 +115,47 @@ fn execute(args: Args) -> io::Result<()> {
                 write!(stdout, " ({detail})")?;
             }
             writeln!(stdout)?;
+            if let Some(wrp) = &finding.wrp {
+                writeln!(
+                    stdout,
+                    "  WRP1 v{}  {} frames  payload {} bytes  version {}  flags 0x{:x}  type 0x{:x}  counter 0x{:x}",
+                    wrp.container_version,
+                    wrp.frames,
+                    wrp.count,
+                    wrp.version,
+                    wrp.flags,
+                    wrp.kind,
+                    wrp.counter
+                )?;
+            }
+            if let Some(fixups) = &finding.pe_fixups {
+                writeln!(
+                    stdout,
+                    "  Rebuilt {} branch targets, {} imports across {} modules, {} relocations",
+                    fixups.branch_targets,
+                    fixups.import_thunks,
+                    fixups.import_modules,
+                    fixups.relocations
+                )?;
+            }
+        }
+        for comparison in &report.pe_comparisons {
+            writeln!(
+                stdout,
+                "PE #{} -> #{}  {} -> {} bytes ({:+})  entry RVA 0x{:x} -> 0x{:x}",
+                comparison.source,
+                comparison.output,
+                comparison.source_size,
+                comparison.output_size,
+                comparison.size_delta,
+                comparison.packed_entry_rva,
+                comparison.unpacked_entry_rva
+            )?;
+            writeln!(
+                stdout,
+                "  Sections {:?} -> {:?}",
+                comparison.packed_sections, comparison.unpacked_sections
+            )?;
         }
         writeln!(
             stdout,

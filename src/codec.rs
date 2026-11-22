@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use crc32fast::Hasher;
@@ -10,6 +10,7 @@ use tempfile::NamedTempFile;
 use crate::{Budget, Problem, Span, invalid, le16, le32};
 
 const BLOCK: usize = 32 * 1024;
+pub(crate) const XZ_MAGIC: &[u8; 6] = b"\xfd7zXZ\0";
 
 #[derive(Clone, Copy)]
 pub(crate) enum Codec {
@@ -17,13 +18,36 @@ pub(crate) enum Codec {
     Deflate,
     Gzip { damaged_signature: Option<[u8; 2]> },
     Zlib,
+    Xz { damaged_signature: Option<[u8; 6]> },
+    Bzip2,
+    Zstd,
+    Lz4,
+}
+
+impl Codec {
+    pub(crate) fn format(self) -> &'static str {
+        match self {
+            Self::Stored => "stored",
+            Self::Deflate => "deflate",
+            Self::Gzip { .. } => "gzip",
+            Self::Zlib => "zlib",
+            Self::Xz { .. } => "xz",
+            Self::Bzip2 => "bzip2",
+            Self::Zstd => "zstd",
+            Self::Lz4 => "lz4",
+        }
+    }
 }
 
 pub(crate) struct Decoded {
-    pub file: NamedTempFile,
+    pub output: Output,
     pub read: u64,
-    pub size: u64,
     pub crc: u32,
+}
+
+pub(crate) struct Output {
+    pub file: NamedTempFile,
+    pub size: u64,
     pub sha256: String,
 }
 
@@ -39,6 +63,11 @@ pub(crate) fn decode(
     if expected_size.is_some_and(|size| size > budget.output_left) {
         return Err(Problem::Limited("decompressed byte budget"));
     }
+    let span = if matches!(codec, Codec::Lz4) {
+        lz4_span(input, span, budget)?
+    } else {
+        span
+    };
     let available = span.length.min(budget.decoder_left);
     input.seek(SeekFrom::Start(span.offset))?;
     let mut limited = input.take(available);
@@ -58,6 +87,24 @@ pub(crate) fn decode(
         Codec::Gzip { damaged_signature } => {
             gzip(&mut data, &mut sink, budget, damaged_signature.is_some())
         }
+        Codec::Xz {
+            damaged_signature: None,
+        } => xz(&mut data, &mut sink, budget),
+        Codec::Xz {
+            damaged_signature: Some(_),
+        } => data
+            .read_exact(&mut [0; XZ_MAGIC.len()])
+            .map_err(Problem::Io)
+            .and_then(|()| {
+                xz(
+                    &mut Cursor::new(XZ_MAGIC).chain(&mut data),
+                    &mut sink,
+                    budget,
+                )
+            }),
+        Codec::Bzip2 => bzip(&mut data, &mut sink, budget),
+        Codec::Zstd => zstd_frame(&mut data, &mut sink, budget),
+        Codec::Lz4 => lz4(&mut data, &mut sink, budget),
     };
     let buffered = data.buffer().len();
     let fetched = available - limited.limit();
@@ -65,17 +112,23 @@ pub(crate) fn decode(
     if available < span.length
         && fetched == available
         && !matches!(result, Err(Problem::Limited(_)))
-        && (result.is_err() || matches!(codec, Codec::Stored))
+        && (result.is_err() || matches!(codec, Codec::Stored | Codec::Lz4))
     {
         return Err(Problem::Limited("decoder input byte budget"));
     }
     result?;
+    let read = fetched - buffered as u64;
+    if matches!(codec, Codec::Lz4) && read != span.length {
+        return Err(invalid("LZ4 decoder stopped before the frame end"));
+    }
     Ok(Decoded {
-        file: sink.file,
-        read: fetched - buffered as u64,
-        size: sink.size,
+        output: Output {
+            file: sink.file,
+            size: sink.size,
+            sha256: format!("{:x}", sink.hash.finalize()),
+        },
+        read,
         crc: sink.crc.finalize(),
-        sha256: format!("{:x}", sink.hash.finalize()),
     })
 }
 
@@ -98,7 +151,7 @@ impl Sink {
             .expected_size
             .is_some_and(|size| data.len() as u64 > size - self.size)
         {
-            return Err(invalid("decoded size exceeds ZIP directory value"));
+            return Err(invalid("decoded size exceeds declared length"));
         }
         self.file.as_file_mut().write_all(data)?;
         self.size += data.len() as u64;
@@ -128,25 +181,200 @@ fn inflate(
     zlib: bool,
 ) -> Result<(), Problem> {
     let mut decoder = Decompress::new(zlib);
+    drive(source, sink, budget, |input, output| {
+        let before = decoder.total_in();
+        let written = decoder.total_out();
+        let end = decoder
+            .decompress(input, output, FlushDecompress::None)
+            .map(|status| status == Status::StreamEnd)
+            .map_err(|error| invalid(error.to_string()));
+        (
+            decoder.total_in() - before,
+            decoder.total_out() - written,
+            end,
+        )
+    })
+}
+
+fn drive(
+    source: &mut impl BufRead,
+    sink: &mut Sink,
+    budget: &mut Budget,
+    mut step: impl FnMut(&[u8], &mut [u8]) -> (u64, u64, Result<bool, Problem>),
+) -> Result<(), Problem> {
     let mut output = [0; BLOCK];
     loop {
         budget.check_time()?;
-        let input = source.fill_buf()?;
-        let before = decoder.total_in();
-        let written = decoder.total_out();
-        let result = decoder.decompress(input, &mut output, FlushDecompress::None);
-        let read = (decoder.total_in() - before) as usize;
-        let produced = (decoder.total_out() - written) as usize;
-        source.consume(read);
+        let (read, produced, end) = step(source.fill_buf()?, &mut output);
+        source.consume(read as usize);
         // Charge generated bytes even if the same step detected corrupt data.
-        sink.append(&output[..produced], budget)?;
-        if result.map_err(|e| invalid(e.to_string()))? == Status::StreamEnd {
+        sink.append(&output[..produced as usize], budget)?;
+        if end? {
             return Ok(());
         }
         if read == 0 && produced == 0 {
             return Err(invalid("compressed stream ended before its end marker"));
         }
     }
+}
+
+fn xz(source: &mut impl BufRead, sink: &mut Sink, budget: &mut Budget) -> Result<(), Problem> {
+    use xz2::stream::{Action, Error, Status, Stream, TELL_UNSUPPORTED_CHECK};
+
+    let mut decoder = Stream::new_stream_decoder(128 * 1024 * 1024, TELL_UNSUPPORTED_CHECK)
+        .map_err(|error| invalid(error.to_string()))?;
+    drive(source, sink, budget, |input, output| {
+        let before = decoder.total_in();
+        let written = decoder.total_out();
+        let end = match decoder.process(input, output, Action::Run) {
+            Err(Error::MemLimit) => Err(Problem::Limited("XZ decoder memory budget")),
+            Err(Error::UnsupportedCheck) => Err(Problem::Unsupported("XZ integrity check".into())),
+            Err(error) => Err(invalid(error.to_string())),
+            Ok(status) => Ok(status == Status::StreamEnd),
+        };
+        (
+            decoder.total_in() - before,
+            decoder.total_out() - written,
+            end,
+        )
+    })
+}
+
+pub(crate) fn damaged_xz(input: &mut File, size: u64) -> io::Result<Option<[u8; 6]>> {
+    let mut header = [0; 12];
+    if size < 32 {
+        return Ok(None);
+    }
+    crate::read_at(input, 0, &mut header)?;
+    let plausible = &header[..6] != XZ_MAGIC
+        && header[6] == 0
+        && matches!(header[7], 1 | 4 | 10)
+        && crc32fast::hash(&header[6..8]) == le32(&header, 8);
+    Ok(plausible.then(|| header[..6].try_into().unwrap()))
+}
+
+fn bzip(source: &mut impl BufRead, sink: &mut Sink, budget: &mut Budget) -> Result<(), Problem> {
+    let mut decoder = bzip2::Decompress::new(false);
+    drive(source, sink, budget, |input, output| {
+        let before = decoder.total_in();
+        let written = decoder.total_out();
+        let end = decoder
+            .decompress(input, output)
+            .map(|status| status == bzip2::Status::StreamEnd)
+            .map_err(|error| invalid(error.to_string()));
+        (
+            decoder.total_in() - before,
+            decoder.total_out() - written,
+            end,
+        )
+    })
+}
+
+fn zstd_frame(
+    source: &mut impl BufRead,
+    sink: &mut Sink,
+    budget: &mut Budget,
+) -> Result<(), Problem> {
+    use zstd::stream::raw::{DParameter, Decoder, InBuffer, Operation, OutBuffer};
+
+    if let Some(id) = zstd::zstd_safe::get_dict_id_from_frame(source.fill_buf()?) {
+        return Err(Problem::Unsupported(format!(
+            "Zstd dictionary {id} required"
+        )));
+    }
+    let mut decoder = Decoder::new()?;
+    decoder.set_parameter(DParameter::WindowLogMax(27))?;
+    drive(source, sink, budget, |input, output| {
+        let mut input = InBuffer::around(input);
+        let mut output = OutBuffer::around(output);
+        let end = decoder
+            .run(&mut input, &mut output)
+            .map(|remaining| remaining == 0)
+            .map_err(|error| invalid(error.to_string()));
+        (input.pos() as u64, output.pos() as u64, end)
+    })
+}
+
+fn lz4_span(input: &mut File, mut span: Span, budget: &mut Budget) -> Result<Span, Problem> {
+    let limit = span.offset + span.length;
+    let mut descriptor = [0; 6];
+    read_lz4_field(input, span.offset, limit, &mut descriptor, budget)?;
+    let flags = descriptor[4];
+    let block_limit = match descriptor[5] >> 4 {
+        4..=7 => 1u64 << (8 + 2 * (descriptor[5] >> 4)),
+        _ => return Err(invalid("invalid LZ4 block size code")),
+    };
+    if flags & 0xc2 != 0x40 || descriptor[5] & 15 != 0 {
+        return Err(invalid("invalid LZ4 frame flags"));
+    }
+    if flags & 1 != 0 {
+        return Err(Problem::Unsupported(
+            "LZ4 frame requires a dictionary".into(),
+        ));
+    }
+    let mut offset = span.offset + 7 + if flags & 8 != 0 { 8 } else { 0 };
+    loop {
+        budget.check_time()?;
+        let mut field = [0; 4];
+        read_lz4_field(input, offset, limit, &mut field, budget)?;
+        offset += 4;
+        let block = le32(&field, 0);
+        if block == 0 {
+            let checksum_size = if flags & 4 != 0 { 4 } else { 0 };
+            if limit - offset < checksum_size {
+                return Err(invalid("truncated LZ4 content checksum"));
+            }
+            span.length = offset - span.offset + checksum_size;
+            return Ok(span);
+        }
+        let size = u64::from(block & 0x7fff_ffff);
+        let checksum_size = if flags & 16 != 0 { 4 } else { 0 };
+        if size > block_limit || size + checksum_size > limit - offset {
+            return Err(invalid("invalid or truncated LZ4 block"));
+        }
+        offset += size + checksum_size;
+    }
+}
+
+fn lz4(source: &mut impl BufRead, sink: &mut Sink, budget: &mut Budget) -> Result<(), Problem> {
+    use lz4_flex::frame::{Error, FrameDecoder};
+
+    let mut decoder = FrameDecoder::new(source);
+    let mut output = [0; BLOCK];
+    loop {
+        budget.check_time()?;
+        match decoder.read(&mut output) {
+            // An empty uncompressed block can also produce a zero-length read.
+            Ok(0) if decoder.get_mut().fill_buf()?.is_empty() => return Ok(()),
+            Ok(size) => sink.append(&output[..size], budget)?,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if error.get_ref().is_some_and(|inner| inner.is::<Error>()) => {
+                return Err(invalid(error.to_string()));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+fn read_lz4_field(
+    input: &mut File,
+    offset: u64,
+    end: u64,
+    field: &mut [u8],
+    budget: &mut Budget,
+) -> Result<(), Problem> {
+    if !offset
+        .checked_add(field.len() as u64)
+        .is_some_and(|next| next <= end)
+    {
+        return Err(invalid("truncated LZ4 frame"));
+    }
+    budget.decoder_left = budget
+        .decoder_left
+        .checked_sub(field.len() as u64)
+        .ok_or(Problem::Limited("decoder input byte budget"))?;
+    crate::read_at(input, offset, field)?;
+    Ok(())
 }
 
 fn gzip(
@@ -232,4 +460,27 @@ fn gzip_text_field(
         remaining -= read;
     }
     Err(Problem::Limited("gzip header string length"))
+}
+
+pub(crate) fn write_output(
+    bytes: &[u8],
+    directory: &Path,
+    budget: &Budget,
+    known_sha256: Option<String>,
+) -> Result<Output, Problem> {
+    let mut file = NamedTempFile::new_in(directory)?;
+    let mut hash = known_sha256.is_none().then(Sha256::new);
+    for chunk in bytes.chunks(64 * 1024) {
+        budget.check_time()?;
+        file.as_file_mut().write_all(chunk)?;
+        if let Some(hash) = &mut hash {
+            hash.update(chunk);
+        }
+    }
+    let sha256 = known_sha256.unwrap_or_else(|| format!("{:x}", hash.unwrap().finalize()));
+    Ok(Output {
+        file,
+        size: bytes.len() as u64,
+        sha256,
+    })
 }

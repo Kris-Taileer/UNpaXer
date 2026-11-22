@@ -77,6 +77,103 @@ fn bad_zip_member_does_not_hide_a_valid_sibling() {
 }
 
 #[test]
+fn recovers_local_zip_entries_individually_without_a_directory() {
+    let (mut archive, central) = zip(&[(b"bad", b"damaged data", 0), (b"good", PAYLOAD, 8)]);
+    archive.truncate(central);
+    archive[33] ^= 1;
+    let (work, report) = analyze(&archive, Limits::default());
+    assert_eq!(finding(&report, "zip").status, Status::Partial);
+    let members = report
+        .findings
+        .iter()
+        .filter(|f| f.format == "zip-entry")
+        .collect::<Vec<_>>();
+    assert_eq!(members.len(), 2);
+    assert_eq!(members[0].status, Status::Rejected);
+    assert_eq!(members[1].status, Status::Complete);
+    assert_eq!(
+        artifact(&work, &report, members[1].output.unwrap()),
+        PAYLOAD
+    );
+
+    archive[6] |= 8;
+    let (_, report) = analyze(&archive, Limits::default());
+    assert_eq!(finding(&report, "zip-entry").status, Status::Unsupported);
+    assert_eq!(report.artifacts.len(), 1);
+}
+
+#[test]
+fn reads_zip64_offsets_and_extra_fields_for_embedded_members() {
+    let (mut archive, central) = zip(&[(b"note", PAYLOAD, 0)]);
+    let mut local_extra = vec![1, 0, 16, 0];
+    local_extra.extend((PAYLOAD.len() as u64).to_le_bytes());
+    local_extra.extend((PAYLOAD.len() as u64).to_le_bytes());
+    put32(&mut archive, 18, u32::MAX);
+    put32(&mut archive, 22, u32::MAX);
+    put16(&mut archive, 28, local_extra.len() as u16);
+    let central = central + local_extra.len();
+    archive.splice(34..34, local_extra);
+    let mut central_extra = vec![1, 0, 24, 0];
+    central_extra.extend((PAYLOAD.len() as u64).to_le_bytes());
+    central_extra.extend((PAYLOAD.len() as u64).to_le_bytes());
+    central_extra.extend(0u64.to_le_bytes());
+    put32(&mut archive, central + 20, u32::MAX);
+    put32(&mut archive, central + 24, u32::MAX);
+    put32(&mut archive, central + 42, u32::MAX);
+    put16(&mut archive, central + 30, central_extra.len() as u16);
+    let end = central + 50 + central_extra.len();
+    archive.splice(central + 50..central + 50, central_extra);
+    put16(&mut archive, end + 8, u16::MAX);
+    put16(&mut archive, end + 10, u16::MAX);
+    put32(&mut archive, end + 12, u32::MAX);
+    put32(&mut archive, end + 16, u32::MAX);
+
+    let mut zip64 = Vec::new();
+    zip64.extend(b"PK\x06\x06");
+    zip64.extend(44u64.to_le_bytes());
+    zip64.extend([45, 0, 45, 0]);
+    zip64.extend([0; 8]);
+    zip64.extend(1u64.to_le_bytes());
+    zip64.extend(1u64.to_le_bytes());
+    zip64.extend(((end - central) as u64).to_le_bytes());
+    zip64.extend((central as u64).to_le_bytes());
+    zip64.extend(b"PK\x06\x07");
+    zip64.extend([0; 4]);
+    zip64.extend((end as u64).to_le_bytes());
+    zip64.extend(1u32.to_le_bytes());
+    archive.splice(end..end, zip64);
+
+    let offset = 23;
+    let mut embedded = vec![0x99; offset];
+    embedded.extend(&archive);
+    embedded.extend(b"suffix");
+    let (work, report) = analyze(&embedded, Limits::default());
+    assert_eq!(
+        finding(&report, "zip").span,
+        Some(Span {
+            offset: offset as u64,
+            length: archive.len() as u64
+        })
+    );
+    assert_eq!(artifact(&work, &report, 1), PAYLOAD);
+
+    embedded[offset + end + 56 + 8] ^= 1;
+    let (_, report) = analyze(&embedded, Limits::default());
+    assert_eq!(finding(&report, "zip").status, Status::Rejected);
+    assert_eq!(report.artifacts.len(), 1);
+}
+
+#[test]
+fn decodes_bzip2_and_zstd_zip_members() {
+    let second = b"A different payload";
+    let (archive, _) = zip(&[(b"bzip2", PAYLOAD, 12), (b"zstd", second, 93)]);
+    let (work, report) = analyze(&archive, Limits::default());
+    assert_eq!(finding(&report, "zip").status, Status::Complete);
+    assert_eq!(artifact(&work, &report, 1), PAYLOAD);
+    assert_eq!(artifact(&work, &report, 2), second);
+}
+
+#[test]
 fn safe_output_names_and_content_dedup_keep_both_origins() {
     let (archive, _) = zip(&[(b"../../outside", PAYLOAD, 0), (b"/etc/test", PAYLOAD, 8)]);
     let (work, report) = analyze(&archive, Limits::default());
@@ -108,6 +205,195 @@ fn discovers_gzip_across_scan_blocks_and_stops_at_member_boundary() {
             length: blob.len() as u64
         })
     );
+}
+
+#[test]
+fn extracts_the_second_jpeg_after_the_first_image_end() {
+    let first = jpeg(2, b"an early \xff\xd9 inside a comment");
+    let second = jpeg(3, b"");
+    let mut album = first.clone();
+    album.extend(&second);
+    album.extend(b"trailing bytes");
+
+    let (work, report) = analyze(&album, Limits::default());
+    let frames: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.source == 0 && f.format == "jpeg")
+        .collect();
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0].status, Status::Complete);
+    assert_eq!(
+        frames[0].span,
+        Some(Span {
+            offset: 0,
+            length: first.len() as u64
+        })
+    );
+    assert_eq!(frames[0].output, None);
+    assert_eq!(frames[1].status, Status::Complete);
+    assert_eq!(
+        frames[1].span,
+        Some(Span {
+            offset: first.len() as u64,
+            length: second.len() as u64
+        })
+    );
+    assert_eq!(frames[1].jpeg.as_ref().unwrap().width, 3);
+    assert_eq!(report.artifacts[1].path.as_deref(), Some("000001.jpg"));
+    assert_eq!(artifact(&work, &report, frames[1].output.unwrap()), second);
+}
+
+#[test]
+fn extracts_embedded_jpeg_across_a_scan_boundary_and_honors_limits() {
+    let image = jpeg(3, b"");
+    let offset = 64 * 1024 - 1;
+    let mut input = vec![0xa5; offset];
+    input.extend(&image);
+    let (work, report) = analyze(&input, Limits::default());
+    assert_eq!(finding(&report, "jpeg").span.unwrap().offset, offset as u64);
+    assert_eq!(artifact(&work, &report, 1), image);
+
+    for limits in [
+        Limits {
+            max_decoder_input_bytes: image.len() as u64 - 1,
+            ..Limits::default()
+        },
+        Limits {
+            max_output_bytes: image.len() as u64 - 1,
+            ..Limits::default()
+        },
+    ] {
+        let (_, report) = analyze(&input, limits);
+        assert_eq!(finding(&report, "jpeg").status, Status::Limited);
+        assert_eq!(report.artifacts.len(), 1);
+    }
+}
+
+#[test]
+fn rejects_truncated_jpegs_and_unframed_marker_pairs() {
+    let image = jpeg(3, b"");
+    for candidate in [&image[..image.len() - 2], b"\xff\xd8\xff\xd9".as_slice()] {
+        let mut input = b"binary prefix".to_vec();
+        input.extend(candidate);
+        let (_, report) = analyze(&input, Limits::default());
+        assert_eq!(finding(&report, "jpeg").status, Status::Rejected);
+        assert_eq!(report.artifacts.len(), 1);
+    }
+}
+
+#[test]
+fn new_streams_preserve_exact_boundaries_and_enforce_budgets() {
+    let first = PAYLOAD.repeat(5000);
+    let second = b"a separate member";
+    for (format, encode) in [
+        ("xz", xz as fn(&[u8]) -> Vec<u8>),
+        ("bzip2", bzip2),
+        ("zstd", zstd),
+        ("lz4", lz4),
+    ] {
+        let frame = encode(&first);
+        let last = encode(second);
+        let offset = 64 * 1024 - 1;
+        let mut input = vec![0xa5; offset];
+        input.extend(&frame);
+        input.extend(&last);
+        input.extend(b"trailing bytes");
+        let (work, report) = analyze(&input, Limits::default());
+        assert_eq!(artifact(&work, &report, 1), first, "{format}");
+        assert_eq!(artifact(&work, &report, 2), second, "{format}");
+        let spans: Vec<_> = report
+            .findings
+            .iter()
+            .filter(|f| f.source == 0 && f.format == format)
+            .filter_map(|f| f.span)
+            .collect();
+        assert_eq!(
+            spans,
+            [
+                Span {
+                    offset: offset as u64,
+                    length: frame.len() as u64
+                },
+                Span {
+                    offset: (offset + frame.len()) as u64,
+                    length: last.len() as u64
+                },
+            ],
+            "{format}"
+        );
+        let (_, report) = analyze(
+            &frame,
+            Limits {
+                max_output_bytes: 4096,
+                ..Limits::default()
+            },
+        );
+        assert_eq!(finding(&report, format).status, Status::Limited, "{format}");
+        assert_eq!(report.artifacts.len(), 1, "{format}");
+    }
+}
+
+#[test]
+fn new_streams_reject_truncation_and_checksum_corruption() {
+    for (format, mut frame, checksum_from_end) in [
+        ("xz", xz(PAYLOAD), 12),
+        ("bzip2", bzip2(PAYLOAD), 2),
+        ("zstd", zstd(PAYLOAD), 1),
+        ("lz4", lz4(PAYLOAD), 1),
+    ] {
+        let (_, report) = analyze(&frame[..frame.len() - 5], Limits::default());
+        assert_eq!(
+            finding(&report, format).status,
+            Status::Rejected,
+            "{format}"
+        );
+        assert_eq!(report.artifacts.len(), 1, "{format}");
+        let index = frame.len() - checksum_from_end;
+        frame[index] ^= 1;
+        let (_, report) = analyze(&frame, Limits::default());
+        assert_eq!(
+            finding(&report, format).status,
+            Status::Rejected,
+            "{format}"
+        );
+        assert_eq!(report.artifacts.len(), 1, "{format}");
+    }
+}
+
+#[test]
+fn repairs_xz_magic_only_with_a_valid_stream() {
+    let mut frame = xz(PAYLOAD);
+    frame[..6].copy_from_slice(b"broken");
+    let (work, report) = analyze(&frame, Limits::default());
+    let finding = finding(&report, "xz");
+    assert_eq!(finding.repair.as_ref().unwrap().before_hex, "62726f6b656e");
+    assert_eq!(finding.span.unwrap().length, frame.len() as u64);
+    assert_eq!(artifact(&work, &report, finding.output.unwrap()), PAYLOAD);
+
+    let footer = frame.len() - 3;
+    frame[footer] ^= 1;
+    let (_, report) = analyze(&frame, Limits::default());
+    let finding = self::finding(&report, "xz");
+    assert_eq!(finding.status, Status::Rejected);
+    assert!(finding.repair.is_none());
+    assert_eq!(report.artifacts.len(), 1);
+}
+
+#[test]
+fn lz4_accepts_empty_blocks_and_requires_an_end_mark() {
+    let mut encoder = lz4_flex::frame::FrameEncoder::new(Vec::new());
+    encoder.write_all(PAYLOAD).unwrap();
+    let mut frame = encoder.finish().unwrap();
+    assert_eq!(frame[4] & (8 | 16 | 4 | 1), 0);
+    frame.splice(7..7, 0x8000_0000u32.to_le_bytes());
+    let (work, report) = analyze(&frame, Limits::default());
+    assert_eq!(artifact(&work, &report, 1), PAYLOAD);
+
+    frame.truncate(frame.len() - 4);
+    let (_, report) = analyze(&frame, Limits::default());
+    assert_eq!(finding(&report, "lz4").status, Status::Rejected);
+    assert_eq!(report.artifacts.len(), 1);
 }
 
 #[test]
@@ -293,8 +579,62 @@ fn gzip(data: &[u8]) -> Vec<u8> {
     encoder.finish().unwrap()
 }
 
+fn jpeg(width: u8, comment: &[u8]) -> Vec<u8> {
+    fn segment(image: &mut Vec<u8>, marker: u8, bytes: &[u8]) {
+        image.extend([0xff, marker]);
+        image.extend((bytes.len() as u16 + 2).to_be_bytes());
+        image.extend(bytes);
+    }
+
+    let mut image = vec![0xff, 0xd8];
+    segment(&mut image, 0xfe, comment);
+    let mut quantization = [1; 65];
+    quantization[0] = 0;
+    segment(&mut image, 0xdb, &quantization);
+    segment(&mut image, 0xc0, &[8, 0, 1, 0, width, 1, 1, 0x11, 0]);
+    for table in [0, 0x10] {
+        let mut huffman = [0; 18];
+        huffman[0] = table;
+        huffman[1] = 1;
+        segment(&mut image, 0xc4, &huffman);
+    }
+    segment(&mut image, 0xda, &[1, 1, 0, 0, 63, 0]);
+    image.extend([0x3f, 0xff, 0xd9]);
+    image
+}
+
 fn zlib(data: &[u8]) -> Vec<u8> {
     let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(data).unwrap();
+    encoder.finish().unwrap()
+}
+
+fn xz(data: &[u8]) -> Vec<u8> {
+    let mut encoder = xz2::write::XzEncoder::new(Vec::new(), 4);
+    encoder.write_all(data).unwrap();
+    encoder.finish().unwrap()
+}
+
+fn bzip2(data: &[u8]) -> Vec<u8> {
+    let mut encoder = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::default());
+    encoder.write_all(data).unwrap();
+    encoder.finish().unwrap()
+}
+
+fn zstd(data: &[u8]) -> Vec<u8> {
+    let mut encoder = zstd::stream::Encoder::new(Vec::new(), 1).unwrap();
+    encoder.include_checksum(true).unwrap();
+    encoder.write_all(data).unwrap();
+    encoder.finish().unwrap()
+}
+
+fn lz4(data: &[u8]) -> Vec<u8> {
+    use lz4_flex::frame::{FrameEncoder, FrameInfo};
+    let info = FrameInfo::new()
+        .content_size(Some(data.len() as u64))
+        .block_checksums(true)
+        .content_checksum(true);
+    let mut encoder = FrameEncoder::with_frame_info(info, Vec::new());
     encoder.write_all(data).unwrap();
     encoder.finish().unwrap()
 }
@@ -321,12 +661,15 @@ fn zip(entries: &[(&[u8], &[u8], u16)]) -> (Vec<u8>, usize) {
     let mut local = Vec::new();
     let mut central = Vec::new();
     for &(name, data, method) in entries {
-        let source = if method == 8 {
-            let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
-            encoder.write_all(data).unwrap();
-            encoder.finish().unwrap()
-        } else {
-            data.to_vec()
+        let source = match method {
+            8 => {
+                let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
+                encoder.write_all(data).unwrap();
+                encoder.finish().unwrap()
+            }
+            12 => bzip2(data),
+            20 | 93 => zstd(data),
+            _ => data.to_vec(),
         };
         let crc = crc32fast::hash(data);
         let mut entry = [0u8; 46];
