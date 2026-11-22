@@ -193,7 +193,6 @@ fn jpeg_coefficients(bytes: &[u8]) -> Result<Carrier, Problem> {
     let mut coefficients = vec![0; SAMPLE_CAP];
     let mut ends = [0; 4];
     let mut components = 0;
-    // The C shim fills only the provided buffers and keeps no references.
     let status = unsafe {
         unpaxer_jpeg_coefficients(
             bytes.as_ptr(),
@@ -310,7 +309,6 @@ impl<F: FnMut(View<'_>) -> Result<(), Problem>> Projections<F> {
         mut info: StegoInfo,
         mut generate: impl FnMut(usize, &mut Vec<u8>),
     ) -> Result<(), Problem> {
-        // Text hints inspect 100 bytes. Bit realignment can consume one extra byte.
         const PREFIX: usize = 101;
         generate(PREFIX, &mut self.prefix);
         let mut generated = false;

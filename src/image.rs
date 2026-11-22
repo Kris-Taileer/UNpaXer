@@ -370,7 +370,7 @@ fn gif(source: &mut Source<'_>) -> Result<Layout, Problem> {
                 });
             }
             0x21 => {
-                source.bytes::<1>(next)?; // Extension label.
+                source.bytes::<1>(next)?;
                 next = gif_blocks(source, next + 1)?;
             }
             0x2c => {

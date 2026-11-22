@@ -55,7 +55,6 @@ int unpaxer_jpeg_coefficients(const unsigned char *bytes, size_t size,
         free(decoder);
         return 2;
     }
-    /* Check virtual-array size before libjpeg allocates coefficient storage. */
     uint64_t slots = 0;
     for (int i = 0; i < jpeg->num_components; i++) {
         const jpeg_component_info *component = &jpeg->comp_info[i];

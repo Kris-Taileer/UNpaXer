@@ -231,7 +231,6 @@ fn pe(
     }))
 }
 
-// Check the program header table, which is also available in stripped executables.
 fn elf(input: &mut File, size: u64, budget: &Budget) -> Result<Option<Executable>, Problem> {
     if size < 52 {
         return Ok(None);

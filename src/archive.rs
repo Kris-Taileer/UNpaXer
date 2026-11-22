@@ -274,7 +274,6 @@ unsafe extern "C" {
 
 pub(crate) struct Reader<'a> {
     handle: NonNull<Handle>,
-    // libarchive's memory source borrows the buffer until the handle is freed.
     _bytes: &'a [u8],
 }
 
@@ -394,7 +393,6 @@ fn with_utf8_locale<T>(read: impl FnOnce() -> T) -> T {
     }
     impl Drop for Locale {
         fn drop(&mut self) {
-            // Restore the calling thread's locale before freeing the temporary one.
             unsafe {
                 libc::uselocale(self.previous);
                 libc::freelocale(self.current);

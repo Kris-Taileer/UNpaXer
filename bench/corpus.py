@@ -1,6 +1,3 @@
-#!/usr/bin/env python3
-"""Run an offline corpus with known payload bytes and report extraction quality."""
-
 import argparse
 import bz2
 import gzip
@@ -263,7 +260,7 @@ def evaluate(binary, cases, workspace, runs):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description="Run an offline corpus with known payload bytes and report extraction quality.")
     parser.add_argument("--binary", type=Path, default=Path("target/release/unpaxer"))
     parser.add_argument("--compare", type=Path, help="Optional earlier UNpaXer binary")
     parser.add_argument("--runs", type=int, default=1)

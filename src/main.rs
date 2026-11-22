@@ -8,51 +8,47 @@ use unpaxer::{Limits, Options, run_with_stego};
 #[derive(Parser)]
 #[command(version, about)]
 struct Args {
-    /// Local binary, archive, or compression stream
+    #[arg(help = "Local binary, archive, or compression stream")]
     input: PathBuf,
 
-    /// New directory for extracted artifacts and report.json
-    #[arg(short, long)]
+    #[arg(
+        short,
+        long,
+        help = "New directory for extracted artifacts and report.json"
+    )]
     output: PathBuf,
 
-    /// Also print the complete JSON report to standard output
-    #[arg(long)]
+    #[arg(long, help = "Also print the complete JSON report to standard output")]
     json: bool,
 
-    /// Use built-in parsers and decoders exclusively
-    #[arg(long)]
+    #[arg(long, help = "Use built-in parsers and decoders exclusively")]
     native_only: bool,
 
-    /// Search image sample bits and JPEG coefficients for hidden payloads
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "Search image sample bits and JPEG coefficients for hidden payloads"
+    )]
     stego: bool,
 
-    /// Maximum number of transformations from the original input
-    #[arg(long, default_value_t = Limits::default().max_depth)]
+    #[arg(long, default_value_t = Limits::default().max_depth, help = "Maximum number of transformations from the original input")]
     max_depth: usize,
 
-    /// Combined scan budget in bytes
-    #[arg(long, default_value_t = Limits::default().max_scan_bytes)]
+    #[arg(long, default_value_t = Limits::default().max_scan_bytes, help = "Combined scan budget in bytes")]
     max_scan_bytes: u64,
 
-    /// Combined decoder input budget in bytes
-    #[arg(long, default_value_t = Limits::default().max_decoder_input_bytes)]
+    #[arg(long, default_value_t = Limits::default().max_decoder_input_bytes, help = "Combined decoder input budget in bytes")]
     max_decoder_input_bytes: u64,
 
-    /// Combined decompressed byte budget, including failed attempts
-    #[arg(long, default_value_t = Limits::default().max_output_bytes)]
+    #[arg(long, default_value_t = Limits::default().max_output_bytes, help = "Combined decompressed byte budget, including failed attempts")]
     max_output_bytes: u64,
 
-    /// Maximum number of stored output files
-    #[arg(long, default_value_t = Limits::default().max_outputs)]
+    #[arg(long, default_value_t = Limits::default().max_outputs, help = "Maximum number of stored output files")]
     max_outputs: usize,
 
-    /// Combined extraction candidate and archive entry limits, each bounded by this value
-    #[arg(long, default_value_t = Limits::default().max_candidates)]
+    #[arg(long, default_value_t = Limits::default().max_candidates, help = "Combined extraction candidate and archive entry limits, each bounded by this value")]
     max_candidates: usize,
 
-    /// Time budget in seconds. Checked between reads and decompression steps
-    #[arg(long, default_value_t = Limits::default().max_seconds)]
+    #[arg(long, default_value_t = Limits::default().max_seconds, help = "Time budget in seconds. Checked between reads and decompression steps")]
     max_seconds: u64,
 }
 

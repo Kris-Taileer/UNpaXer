@@ -20,7 +20,7 @@ pub(super) fn probe(source: &mut Source<'_>) -> Result<Option<(Kind, Layout)>, P
     let mut sequence = false;
     for (index, brand) in brands.as_chunks::<4>().0.iter().enumerate() {
         if index == 1 {
-            continue; // Minor version.
+            continue;
         }
         match brand {
             b"avif" | b"avis" => kind = Some(Kind::Avif),
@@ -255,7 +255,7 @@ fn read_locations(source: &mut Source<'_>, header: BoxHeader) -> Result<Vec<Exte
     let mut extents = Vec::new();
     for _ in 0..item_count {
         source.budget.charge_entry()?;
-        cursor.read(source, id_size)?; // Item ID.
+        cursor.read(source, id_size)?;
         let method = if version == 0 {
             0
         } else {

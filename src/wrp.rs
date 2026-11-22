@@ -11,7 +11,6 @@ const MAX_PAYLOAD: usize = 64;
 const PACKED_HEADER: usize = 6;
 const MAX_PACKED: usize = PACKED_HEADER + MAX_PAYLOAD;
 const MAX_RLE: usize = 3 * MAX_PACKED;
-// A frame may carry one byte, plus its header. Allow an end marker.
 const MAX_BODY: usize = 2 * MAX_RLE + 1;
 
 #[derive(Debug, Serialize)]
@@ -42,7 +41,6 @@ pub(crate) struct Decoded {
     pub damaged_signature: Option<[u8; 4]>,
 }
 
-/// A damaged signature is probed only at the start of an artifact.
 pub(crate) fn damaged_prefix(input: &mut File, size: u64) -> std::io::Result<bool> {
     if size < HEADER as u64 + 3 {
         return Ok(false);
@@ -170,8 +168,6 @@ enum Rle {
     Value(usize),
 }
 
-/// Undo framing, XOR, nibbles, and RLE without allocating intermediate buffers.
-/// The transform and RLE states span frame boundaries.
 fn decode_frames(
     mut body: &[u8],
     packed: &mut [u8; MAX_PACKED],

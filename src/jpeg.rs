@@ -168,7 +168,7 @@ fn read_scan(source: &mut impl BufRead, frame: &Frame) -> Result<(), Problem> {
             return Err(invalid("unknown or repeated JPEG scan component"));
         }
         unseen[id] = false;
-        byte(source)?; // Table selectors.
+        byte(source)?;
     }
     skip(source, 3)
 }
@@ -190,7 +190,7 @@ fn scan_end(source: &mut impl BufRead, budget: &Budget) -> Result<u8, Problem> {
         has_data |= marker != 0;
         source.consume(marker + 1);
         match marker_code(source, budget)? {
-            0x00 => has_data = true, // Byte stuffing turns FF 00 into data.
+            0x00 => has_data = true,
             0xd0..=0xd7 => (),
             code if has_data => return Ok(code),
             _ => return Err(invalid("empty JPEG entropy-coded scan")),

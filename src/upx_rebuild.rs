@@ -579,7 +579,7 @@ fn assemble(
     for index in [4, 11, 12] {
         clear_directory(headers, count, index);
     }
-    headers[12..20].fill(0); // Original COFF symbol tables can refer to omitted trailers.
+    headers[12..20].fill(0);
     write_u32(headers, 24 + 60, headers_size as u32);
     write_u32(headers, 24 + 64, 0);
     let mut file = vec![0; end as usize];

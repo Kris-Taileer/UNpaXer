@@ -190,7 +190,6 @@ fn recover_from_stub(
         let method = Method::from_code(code).unwrap();
         match nrv::decode(&bytes, method, BLOCK_LIMIT as usize, budget) {
             Ok((decoded, consumed)) => {
-                // UPX zero-pads the encoded block to align the loader on a 16-byte boundary.
                 let padding = &bytes[consumed..];
                 if padding.len() > 15 || padding.iter().any(|&byte| byte != 0) {
                     continue;
@@ -223,7 +222,6 @@ fn stub_range(input: &mut File, layout: PackedPe) -> Result<Span, Problem> {
     let count = (layout.data.length - entry).min(code.len() as u64) as usize;
     read_at(input, layout.data.offset + entry, &mut code[..count])?;
     for (delta, pair) in code[..count].windows(14).enumerate() {
-        // Standard AMD64 stub loads the stream and destination with consecutive LEAs.
         if pair[..3] != [0x48, 0x8d, 0x35] || pair[7..10] != [0x48, 0x8d, 0xbe] {
             continue;
         }

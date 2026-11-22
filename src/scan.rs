@@ -126,7 +126,6 @@ fn find_with_workers(
 ) -> io::Result<Candidates> {
     let mut result = Candidates::default();
     let mut hash = (hash_input && length == size).then(Sha256::new);
-    // A separate bounded observation buffer leaves room to discard raw hits before probing.
     let observations = budget.candidates_left.saturating_mul(4).clamp(4096, 131072);
     let batch = SEGMENT * workers;
     let mut block = vec![0; length.min(batch as u64) as usize + OVERLAP];

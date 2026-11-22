@@ -177,13 +177,10 @@ struct Engine<'a> {
     by_hash: HashMap<String, usize>,
 }
 
-/// Analyze a regular file and write verified outputs plus report.json to a new directory.
-/// Offsets in each finding are relative to its source artifact.
 pub fn run(input_path: &Path, directory: &Path, limits: Limits) -> io::Result<Report> {
     run_with_options(input_path, directory, limits, Options::default())
 }
 
-/// Analyze a regular file with an explicit decoder policy.
 pub fn run_with_options(
     input_path: &Path,
     directory: &Path,
@@ -193,7 +190,6 @@ pub fn run_with_options(
     run_with_stego(input_path, directory, limits, options, false)
 }
 
-/// Analyze a regular file and optionally inspect decoded image samples for hidden payloads.
 pub fn run_with_stego(
     input_path: &Path,
     directory: &Path,
@@ -1180,7 +1176,6 @@ impl Engine<'_> {
         let container = self.report.findings.len();
         self.report.findings.push(finding);
         for entry in archive.entries {
-            // The signature scan also finds each member header as a potential TAR start.
             covered.tar_headers.insert(entry.offset);
             let mut finding = Finding::new(id, "tar-entry", entry.offset);
             finding.name = Some(entry.name);

@@ -57,7 +57,6 @@ impl Archive {
             central_offset,
             directory,
         } = header;
-        // The central directory duplicates the metadata used to verify each local record.
         let mut entries = Vec::new();
         let mut first_header = central_offset;
         input.seek(io::SeekFrom::Start(central_offset))?;

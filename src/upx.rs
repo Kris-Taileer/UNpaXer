@@ -61,7 +61,6 @@ mod linux {
         let prlimit = required_tool("prlimit")?;
         let directory = directory.canonicalize()?;
 
-        // Give the decoder a private input snapshot and a single writable file.
         let source = stage_input(input, size, &directory, budget)?;
         let mut result = NamedTempFile::new_in(directory)?;
         let mut command = Command::new(prlimit);

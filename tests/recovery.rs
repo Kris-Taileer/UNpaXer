@@ -490,7 +490,7 @@ fn weak_image_signatures_do_not_use_the_candidate_budget_without_plausible_heade
     let mut icon_like = [0; 22];
     icon_like[2] = 1;
     icon_like[4] = 1;
-    icon_like[10] = 67; // Invalid ICO plane count.
+    icon_like[10] = 67;
     icon_like[14] = 32;
     icon_like[18] = 22;
     let image = jpeg(3, b"");
@@ -581,7 +581,7 @@ fn decodes_png_metadata_and_data_after_validated_scanlines() {
     let fixed = finding(&report, "image-signature-repair");
     assert_eq!(fixed.repair.as_ref().unwrap().offset, offset);
     assert_eq!(artifact(&work, &report, fixed.output.unwrap()), input);
-    broken[29] ^= 1; // IHDR CRC.
+    broken[29] ^= 1;
     let (_, report) = analyze(&broken, Limits::default());
     assert_eq!(
         finding(&report, "image-signature-repair").status,
@@ -1001,13 +1001,12 @@ fn jpeg_ac_fixture(hidden: &[u8]) -> Vec<u8> {
     let mut ac_table = [0; 20];
     ac_table[0] = 0x10;
     ac_table[1..4].fill(1);
-    ac_table[17..20].copy_from_slice(&[0, 1, 2]); // EOB, amplitude sizes 1 and 2.
+    ac_table[17..20].copy_from_slice(&[0, 1, 2]);
     jpeg_segment(&mut image, 0xc4, &ac_table);
     jpeg_segment(&mut image, 0xda, &[1, 1, 0, 0, 63, 0]);
     let mut entropy = Vec::new();
     for &byte in hidden.iter().chain(&[0]) {
         for bit in (0..8).rev() {
-            // Each block starts with DC=0, carries one nonzero AC coefficient, then EOB.
             let block: &[u8] = if byte & (1 << bit) == 0 {
                 b"0110100"
             } else {
