@@ -1014,17 +1014,13 @@ impl Engine<'_> {
         finding
             .evidence
             .push("archive header checksums and byte range verified");
-        let bytes = match archive::archive_bytes(input, span, &mut self.budget) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                finding.failed(error)?;
-                self.report.findings.push(finding);
-                return Ok(None);
-            }
-        };
         let container = self.report.findings.len();
         self.report.findings.push(finding);
-        let result = self.read_native_entries(id, kind, span, &bytes);
+        let mut source = archive::ArchiveInput::new(input, span, &self.budget);
+        let result = source
+            .reader(kind)
+            .and_then(|mut reader| self.read_native_entries(id, kind, span, &mut reader));
+        self.budget.decoder_left = source.remaining();
         match result {
             Ok(complete) => {
                 if !complete {
@@ -1050,9 +1046,8 @@ impl Engine<'_> {
         id: usize,
         kind: archive::Kind,
         span: Span,
-        bytes: &[u8],
+        reader: &mut archive::Reader<'_, '_>,
     ) -> Result<bool, Problem> {
-        let mut reader = archive::Reader::open(bytes, kind)?;
         let mut complete = true;
         loop {
             self.budget.check_time()?;
@@ -1411,11 +1406,10 @@ impl Engine<'_> {
             stego::Payload::Archive { seven } => {
                 let (kind, span) =
                     archive::probe(&mut temporary, 0, length, seven, &mut self.budget)?;
-                let mut reader = archive::Reader::open(&bytes[..span.length as usize], kind)?;
-                self.budget.check_time()?;
-                reader
-                    .next()?
-                    .ok_or_else(|| invalid("derived archive has no validated entry header"))?;
+                let mut source = archive::ArchiveInput::new(&mut temporary, span, &self.budget);
+                let entry = source.reader(kind).and_then(|mut reader| reader.next());
+                self.budget.decoder_left = source.remaining();
+                entry?.ok_or_else(|| invalid("derived archive has no validated entry header"))?;
                 Ok((span.length as usize, if seven { "7z" } else { "rar" }))
             }
             stego::Payload::Zip => {

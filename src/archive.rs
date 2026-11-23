@@ -1,13 +1,17 @@
 use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
 use std::fs::File;
-
+use std::marker::PhantomData;
 use std::ptr::{self, NonNull};
+use std::time::{Duration, Instant};
 
 use crate::{Budget, Problem, Span, invalid, le16, le32, read_at};
 
 pub(crate) const SEVEN: &[u8] = b"7z\xbc\xaf\x27\x1c";
 pub(crate) const RAR: &[u8] = b"Rar!\x1a\x07";
 pub(crate) const MAX_INPUT: u64 = 64 * 1024 * 1024;
+const READ_BLOCK: usize = 64 * 1024;
+const ARCHIVE_FAILED: i64 = -25;
+const ARCHIVE_FATAL: i64 = -30;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Kind {
@@ -251,6 +255,11 @@ struct RawEntry {
     opaque: [u8; 0],
 }
 
+type ReadCallback = unsafe extern "C" fn(*mut Handle, *mut c_void, *mut *const c_void) -> isize;
+type SeekCallback = unsafe extern "C" fn(*mut Handle, *mut c_void, i64, c_int) -> i64;
+type SkipCallback = unsafe extern "C" fn(*mut Handle, *mut c_void, i64) -> i64;
+type LifecycleCallback = unsafe extern "C" fn(*mut Handle, *mut c_void) -> c_int;
+
 #[link(name = "archive")]
 unsafe extern "C" {
     fn archive_read_new() -> *mut Handle;
@@ -258,7 +267,15 @@ unsafe extern "C" {
     fn archive_read_support_format_7zip(handle: *mut Handle) -> c_int;
     fn archive_read_support_format_rar(handle: *mut Handle) -> c_int;
     fn archive_read_support_format_rar5(handle: *mut Handle) -> c_int;
-    fn archive_read_open_memory(handle: *mut Handle, data: *const c_void, size: usize) -> c_int;
+    fn archive_read_set_seek_callback(handle: *mut Handle, seek: SeekCallback) -> c_int;
+    fn archive_read_open2(
+        handle: *mut Handle,
+        data: *mut c_void,
+        open: Option<LifecycleCallback>,
+        read: ReadCallback,
+        skip: Option<SkipCallback>,
+        close: Option<LifecycleCallback>,
+    ) -> c_int;
     fn archive_read_next_header(handle: *mut Handle, entry: *mut *mut RawEntry) -> c_int;
     fn archive_read_data(handle: *mut Handle, dest: *mut c_void, len: usize) -> isize;
     fn archive_error_string(handle: *mut Handle) -> *const c_char;
@@ -272,9 +289,122 @@ unsafe extern "C" {
     fn archive_entry_hardlink(entry: *mut RawEntry) -> *const c_char;
 }
 
-pub(crate) struct Reader<'a> {
+pub(crate) struct ArchiveInput<'a> {
+    file: &'a mut File,
+    span: Span,
+    position: u64,
+    remaining: u64,
+    started: Instant,
+    duration: Duration,
+    buffer: Vec<u8>,
+    failure: Option<Problem>,
+}
+
+impl<'a> ArchiveInput<'a> {
+    pub(crate) fn new(file: &'a mut File, span: Span, budget: &Budget) -> Self {
+        Self {
+            file,
+            span,
+            position: 0,
+            remaining: budget.decoder_left,
+            started: budget.started,
+            duration: budget.duration,
+            buffer: vec![0; READ_BLOCK],
+            failure: None,
+        }
+    }
+
+    pub(crate) fn remaining(&self) -> u64 {
+        self.remaining
+    }
+
+    pub(crate) fn reader(&mut self, kind: Kind) -> Result<Reader<'_, 'a>, Problem> {
+        Reader::open(self, kind)
+    }
+
+    fn check_time(&self) -> Result<(), Problem> {
+        if self.started.elapsed() >= self.duration {
+            return Err(Problem::Limited("time budget"));
+        }
+        Ok(())
+    }
+
+    fn read(&mut self) -> Result<usize, Problem> {
+        self.check_time()?;
+        let unread = self.span.length - self.position;
+        if unread == 0 {
+            return Ok(0);
+        }
+        let length = unread.min(self.remaining).min(self.buffer.len() as u64) as usize;
+        if length == 0 {
+            return Err(Problem::Limited("decoder input byte budget"));
+        }
+        read_at(
+            self.file,
+            self.span.offset + self.position,
+            &mut self.buffer[..length],
+        )?;
+        self.position += length as u64;
+        self.remaining -= length as u64;
+        Ok(length)
+    }
+}
+
+unsafe extern "C" fn read_block(
+    _: *mut Handle,
+    data: *mut c_void,
+    output: *mut *const c_void,
+) -> isize {
+    let source = unsafe { &mut *data.cast::<ArchiveInput<'_>>() };
+    unsafe { *output = ptr::null() };
+    if source.failure.is_some() {
+        return -1;
+    }
+    match source.read() {
+        Ok(length) => {
+            unsafe { *output = source.buffer.as_ptr().cast() };
+            length as isize
+        }
+        Err(error) => {
+            source.failure = Some(error);
+            -1
+        }
+    }
+}
+
+unsafe extern "C" fn seek_block(
+    _: *mut Handle,
+    data: *mut c_void,
+    offset: i64,
+    whence: c_int,
+) -> i64 {
+    let source = unsafe { &mut *data.cast::<ArchiveInput<'_>>() };
+    if source.failure.is_some() {
+        return ARCHIVE_FATAL;
+    }
+    if let Err(error) = source.check_time() {
+        source.failure = Some(error);
+        return ARCHIVE_FATAL;
+    }
+    let base = match whence {
+        0 => 0,
+        1 => source.position,
+        2 => source.span.length,
+        _ => return ARCHIVE_FAILED,
+    };
+    match base.checked_add_signed(offset) {
+        Some(position) if position <= source.span.length => {
+            source.position = position;
+            position as i64
+        }
+        _ => ARCHIVE_FAILED,
+    }
+}
+
+pub(crate) struct Reader<'source, 'file> {
     handle: NonNull<Handle>,
-    _bytes: &'a [u8],
+    source: NonNull<ArchiveInput<'file>>,
+    _input: PhantomData<&'source mut ArchiveInput<'file>>,
 }
 
 pub(crate) struct Entry {
@@ -285,13 +415,14 @@ pub(crate) struct Entry {
     pub warning: Option<String>,
 }
 
-impl<'a> Reader<'a> {
-    pub(crate) fn open(bytes: &'a [u8], kind: Kind) -> Result<Self, Problem> {
+impl<'source, 'file> Reader<'source, 'file> {
+    fn open(input: &'source mut ArchiveInput<'file>, kind: Kind) -> Result<Self, Problem> {
         let handle = NonNull::new(unsafe { archive_read_new() })
             .ok_or(Problem::Limited("native archive decoder allocation"))?;
-        let reader = Self {
+        let mut reader = Self {
             handle,
-            _bytes: bytes,
+            source: NonNull::from(input),
+            _input: PhantomData,
         };
         let handle = reader.handle.as_ptr();
         let selection = unsafe {
@@ -307,10 +438,21 @@ impl<'a> Reader<'a> {
                 kind.name()
             )));
         }
-        if with_utf8_locale(|| unsafe {
-            archive_read_open_memory(handle, bytes.as_ptr().cast(), bytes.len())
-        }) != 0
-        {
+        if unsafe { archive_read_set_seek_callback(handle, seek_block) } != 0 {
+            return Err(reader.error());
+        }
+        let status = with_utf8_locale(|| unsafe {
+            archive_read_open2(
+                handle,
+                reader.source.as_ptr().cast(),
+                None,
+                read_block,
+                None,
+                None,
+            )
+        });
+        reader.check_input()?;
+        if status != 0 {
             return Err(reader.error());
         }
         Ok(reader)
@@ -323,6 +465,7 @@ impl<'a> Reader<'a> {
     fn next_entry(&mut self) -> Result<Option<Entry>, Problem> {
         let mut entry = ptr::null_mut();
         let status = unsafe { archive_read_next_header(self.handle.as_ptr(), &mut entry) };
+        self.check_input()?;
         if status == 1 {
             return Ok(None);
         }
@@ -362,7 +505,16 @@ impl<'a> Reader<'a> {
         let size = unsafe {
             archive_read_data(self.handle.as_ptr(), dest.as_mut_ptr().cast(), dest.len())
         };
+        self.check_input()?;
         usize::try_from(size).map_err(|_| self.error())
+    }
+
+    fn check_input(&mut self) -> Result<(), Problem> {
+        let source = unsafe { self.source.as_mut() };
+        if let Some(error) = source.failure.take() {
+            return Err(error);
+        }
+        source.check_time()
     }
 
     fn error(&self) -> Problem {
@@ -419,7 +571,7 @@ fn with_utf8_locale<T>(read: impl FnOnce() -> T) -> T {
     read()
 }
 
-impl Drop for Reader<'_> {
+impl Drop for Reader<'_, '_> {
     fn drop(&mut self) {
         unsafe {
             archive_read_free(self.handle.as_ptr());
@@ -446,4 +598,51 @@ pub(crate) fn archive_bytes(
         source.fill(index as u64 * 64 * 1024, chunk)?;
     }
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use super::*;
+
+    #[test]
+    fn archive_callbacks_bound_seeks_and_charge_repeated_reads() {
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(b"prefixARCHIVEsuffix").unwrap();
+        let mut input = ArchiveInput::new(
+            &mut file,
+            Span {
+                offset: 6,
+                length: 7,
+            },
+            &Budget {
+                started: Instant::now(),
+                duration: Duration::from_secs(60),
+                decoder_left: 5,
+                scan_left: 0,
+                output_left: 0,
+                candidates_left: 0,
+                entries_left: 0,
+            },
+        );
+        let context = NonNull::from(&mut input).as_ptr().cast();
+        let mut bytes = ptr::null();
+        unsafe {
+            assert_eq!(seek_block(ptr::null_mut(), context, 1, 2), ARCHIVE_FAILED);
+            assert_eq!(seek_block(ptr::null_mut(), context, -2, 2), 5);
+            assert_eq!(read_block(ptr::null_mut(), context, &mut bytes), 2);
+            assert_eq!(std::slice::from_raw_parts(bytes.cast::<u8>(), 2), b"VE");
+            assert_eq!(read_block(ptr::null_mut(), context, &mut bytes), 0);
+            assert_eq!(seek_block(ptr::null_mut(), context, 0, 0), 0);
+            assert_eq!(read_block(ptr::null_mut(), context, &mut bytes), 3);
+            assert_eq!(std::slice::from_raw_parts(bytes.cast::<u8>(), 3), b"ARC");
+            assert_eq!(read_block(ptr::null_mut(), context, &mut bytes), -1);
+        }
+        assert!(matches!(
+            input.failure,
+            Some(Problem::Limited("decoder input byte budget"))
+        ));
+        assert_eq!(input.remaining(), 0);
+    }
 }
