@@ -413,23 +413,8 @@ fn finds_images_in_zip_entry_comments() {
 
 #[test]
 fn validates_an_embedded_cabinet_and_its_declared_extent() {
-    let name = b"config.txt\0";
-    let records = 44 + 16 + name.len();
-    let mut archive = vec![0; records + 8];
-    archive[..4].copy_from_slice(b"MSCF");
-    let length = (archive.len() + PAYLOAD.len()) as u32;
-    put32(&mut archive, 8, length);
-    put32(&mut archive, 16, 44);
-    archive[24..26].copy_from_slice(&[3, 1]);
-    put16(&mut archive, 26, 1);
-    put16(&mut archive, 28, 1);
-    put32(&mut archive, 36, records as u32);
-    put16(&mut archive, 40, 1);
-    put32(&mut archive, 44, PAYLOAD.len() as u32);
-    archive[60..records].copy_from_slice(name);
-    put16(&mut archive, records + 4, PAYLOAD.len() as u16);
-    put16(&mut archive, records + 6, PAYLOAD.len() as u16);
-    archive.extend_from_slice(PAYLOAD);
+    let mut archive = cabinet(b"config.txt\0", PAYLOAD);
+    let length = archive.len() as u64;
     let mut input = b"carrier".to_vec();
     let start = input.len() as u64;
     input.extend_from_slice(&archive);
@@ -439,7 +424,7 @@ fn validates_an_embedded_cabinet_and_its_declared_extent() {
         finding(&report, "cab").span,
         Some(Span {
             offset: start,
-            length: u64::from(length),
+            length
         })
     );
     let member = finding(&report, "cab-entry");
@@ -452,6 +437,90 @@ fn validates_an_embedded_cabinet_and_its_declared_extent() {
     put16(&mut archive, 30, 2);
     let (_, report) = analyze(&archive, Limits::default());
     assert_eq!(finding(&report, "cab").status, Status::Unsupported);
+}
+
+#[test]
+fn extracts_cfb_mini_streams_and_finds_a_cabinet_in_an_msi() {
+    use std::io::Cursor;
+
+    let mut compound = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+    let member_name = format!(
+        "/{}{}",
+        char::from_u32(0x3800 + 12 + 10 * 64).unwrap(),
+        char::from_u32(0x4800 + 11).unwrap()
+    );
+    let cab = cabinet(b"config.txt\0", PAYLOAD);
+    compound
+        .create_stream(&member_name)
+        .unwrap()
+        .write_all(&cab)
+        .unwrap();
+    compound
+        .create_stream("/large")
+        .unwrap()
+        .write_all(&vec![b'l'; 5000])
+        .unwrap();
+    compound.flush().unwrap();
+    let cfb = compound.into_inner().into_inner();
+    let (work, report) = analyze(&cfb, Limits::default());
+    assert_eq!(finding(&report, "cfb").status, Status::Complete);
+    let stream = report
+        .findings
+        .iter()
+        .find(|f| f.name.as_deref() == Some(member_name.as_str()))
+        .unwrap();
+    assert_eq!(artifact(&work, &report, stream.output.unwrap()), cab);
+
+    let mut compound = cfb::CompoundFile::open(Cursor::new(cfb)).unwrap();
+    compound
+        .set_storage_clsid("/", "000c1084-0000-0000-c000-000000000046".parse().unwrap())
+        .unwrap();
+    compound.flush().unwrap();
+    let msi = compound.into_inner().into_inner();
+    let (work, report) = analyze(&msi, Limits::default());
+    assert_eq!(finding(&report, "msi").status, Status::Partial);
+    let stream = report
+        .findings
+        .iter()
+        .find(|f| f.name.as_deref() == Some("/CAB"))
+        .unwrap();
+    assert_eq!(artifact(&work, &report, stream.output.unwrap()), cab);
+    let member = report
+        .findings
+        .iter()
+        .find(|f| f.format == "cab-entry" && Some(f.source) == stream.output)
+        .unwrap();
+    assert_eq!(member.name.as_deref(), Some("config.txt"));
+    assert_eq!(artifact(&work, &report, member.output.unwrap()), PAYLOAD);
+
+    let (_, limited) = analyze(
+        &msi,
+        Limits {
+            max_decoder_input_bytes: 128,
+            ..Limits::default()
+        },
+    );
+    assert_eq!(finding(&limited, "cfb").status, Status::Limited);
+}
+
+fn cabinet(name: &[u8], payload: &[u8]) -> Vec<u8> {
+    let records = 44 + 16 + name.len();
+    let mut archive = vec![0; records + 8];
+    archive[..4].copy_from_slice(b"MSCF");
+    let length = (archive.len() + payload.len()) as u32;
+    put32(&mut archive, 8, length);
+    put32(&mut archive, 16, 44);
+    archive[24..26].copy_from_slice(&[3, 1]);
+    put16(&mut archive, 26, 1);
+    put16(&mut archive, 28, 1);
+    put32(&mut archive, 36, records as u32);
+    put16(&mut archive, 40, 1);
+    put32(&mut archive, 44, payload.len() as u32);
+    archive[60..records].copy_from_slice(name);
+    put16(&mut archive, records + 4, payload.len() as u16);
+    put16(&mut archive, records + 6, payload.len() as u16);
+    archive.extend_from_slice(payload);
+    archive
 }
 
 #[test]

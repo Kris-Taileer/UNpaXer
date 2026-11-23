@@ -7,6 +7,7 @@ description = "Evidence-driven recursive binary extraction"
 [dependencies]
 adler2 = "2"
 bzip2 = "0.6"
+cfb = "0.14"
 clap = { version = "4.5", features = ["derive"] }
 crc32fast = "1"
 flate2 = "1"

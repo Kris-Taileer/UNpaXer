@@ -1,10 +1,12 @@
 mod archive;
 mod codec;
+mod compound;
 mod executable;
 mod hexdump;
 mod image;
 mod jpeg;
 mod nrv;
+mod range;
 mod report;
 mod scan;
 mod stego;
@@ -769,6 +771,10 @@ impl Engine<'_> {
                 Format::Wrp => self.extract_wrp(id, input, size, offset, false)?,
                 Format::Stream(codec) => self.extract_stream(id, input, size, offset, codec)?,
                 Format::Hexdump => self.extract_hexdump(id, input, size, offset)?,
+                Format::Compound => {
+                    self.extract_compound(id, input, offset, size)?;
+                    None
+                }
                 Format::Image(kind) => {
                     self.extract_image(id, input, size, offset, kind, covered)?
                 }

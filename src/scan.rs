@@ -6,7 +6,9 @@ use std::thread;
 use memchr::memmem::Finder;
 use sha2::{Digest, Sha256};
 
-use crate::{Budget, Codec, archive, codec::XZ_MAGIC, hexdump, image, read_at, tar, wrp, zip};
+use crate::{
+    Budget, Codec, archive, codec::XZ_MAGIC, compound, hexdump, image, read_at, tar, wrp, zip,
+};
 
 pub(crate) const GZIP: &[u8; 3] = b"\x1f\x8b\x08";
 const SEGMENT: usize = 1024 * 1024;
@@ -22,6 +24,7 @@ pub(crate) enum Format {
     Wrp,
     Stream(Codec),
     Hexdump,
+    Compound,
     Image(image::Kind),
 }
 
@@ -41,7 +44,7 @@ pub(crate) struct Candidate {
     pub format: Format,
 }
 
-static FINDERS: LazyLock<[(Finder<'static>, Format); 16]> = LazyLock::new(|| {
+static FINDERS: LazyLock<[(Finder<'static>, Format); 17]> = LazyLock::new(|| {
     use Format::*;
     [
         (Finder::new(zip::END), ZipEnd),
@@ -51,6 +54,7 @@ static FINDERS: LazyLock<[(Finder<'static>, Format); 16]> = LazyLock::new(|| {
         (Finder::new(archive::RAR), Archive(archive::Kind::Rar4)),
         (Finder::new(archive::AR), Archive(archive::Kind::Ar)),
         (Finder::new(archive::CAB), Archive(archive::Kind::Cab)),
+        (Finder::new(compound::MAGIC), Compound),
         (Finder::new(archive::NEWC), Archive(archive::Kind::Cpio)),
         (Finder::new(archive::CPIO_CRC), Archive(archive::Kind::Cpio)),
         (Finder::new(wrp::MAGIC), Wrp),
