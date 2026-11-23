@@ -835,6 +835,12 @@ impl Engine<'_> {
         finding
             .evidence
             .push("consistent ZIP end record and central directory");
+        finding.profile = archive.package_profile();
+        if finding.profile.is_some() {
+            finding
+                .evidence
+                .push("ZIP member paths match a known package layout");
+        }
         let container = self.report.findings.len();
         self.report.findings.push(finding);
         let comment_start = end + zip::END_HEADER_LEN;
@@ -866,6 +872,28 @@ impl Engine<'_> {
             if let Err(error) = outcome {
                 finding.failed(error)?;
                 complete = false;
+            }
+            const EPUB_MIMETYPE: &[u8] = b"application/epub+zip";
+            if entry.name == "mimetype"
+                && entry.header_offset == archive.span.offset
+                && matches!(entry.codec(), Ok(Codec::Stored))
+                && entry.size == EPUB_MIMETYPE.len() as u64
+                && finding.output.is_some()
+                && self.report.findings[container].profile.is_none()
+                && archive.has_member("META-INF/container.xml")
+                && let Some(span) = finding.span
+                && let Some(remaining) = self.budget.decoder_left.checked_sub(span.length)
+            {
+                let mut mime = [0; EPUB_MIMETYPE.len()];
+                read_at(input, span.offset, &mut mime)?;
+                self.budget.decoder_left = remaining;
+                if mime == EPUB_MIMETYPE {
+                    let parent = &mut self.report.findings[container];
+                    parent.profile = Some("epub");
+                    parent
+                        .evidence
+                        .push("EPUB media type and container manifest path checked");
+                }
             }
             covered.retain_output(&finding);
             let time_exhausted = self.budget.check_time().is_err();

@@ -38,6 +38,25 @@ pub(crate) struct Member {
 }
 
 impl Archive {
+    pub(crate) fn has_member(&self, name: &str) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| entry.name == name && !entry.directory)
+    }
+
+    pub(crate) fn package_profile(&self) -> Option<&'static str> {
+        let layouts = [
+            ("apk", "AndroidManifest.xml", "classes.dex"),
+            ("apk", "AndroidManifest.xml", "resources.arsc"),
+            ("docx", "[Content_Types].xml", "word/document.xml"),
+            ("xlsx", "[Content_Types].xml", "xl/workbook.xml"),
+            ("pptx", "[Content_Types].xml", "ppt/presentation.xml"),
+        ];
+        layouts.into_iter().find_map(|(profile, marker, member)| {
+            (self.has_member(marker) && self.has_member(member)).then_some(profile)
+        })
+    }
+
     pub fn probe(
         input: &mut File,
         file_size: u64,

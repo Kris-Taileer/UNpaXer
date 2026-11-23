@@ -105,6 +105,8 @@ impl ImageInfo {
 pub struct Finding {
     pub source: usize,
     pub format: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<&'static str>,
     pub offset: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub span: Option<Span>,
@@ -148,6 +150,7 @@ impl Finding {
         Self {
             source,
             format,
+            profile: None,
             offset,
             span: None,
             name: None,

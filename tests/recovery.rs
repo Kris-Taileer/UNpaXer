@@ -335,6 +335,73 @@ fn reads_zip64_offsets_and_extra_fields_for_embedded_members() {
 }
 
 #[test]
+fn identifies_zip_packages_by_internal_structure() {
+    for (entries, profile) in [
+        (
+            [
+                (b"AndroidManifest.xml".as_slice(), b"manifest".as_slice(), 8),
+                (b"classes.dex".as_slice(), PAYLOAD, 0),
+            ],
+            Some("apk"),
+        ),
+        (
+            [
+                (b"[Content_Types].xml".as_slice(), b"types".as_slice(), 8),
+                (b"word/document.xml".as_slice(), PAYLOAD, 8),
+            ],
+            Some("docx"),
+        ),
+        (
+            [
+                (
+                    b"mimetype".as_slice(),
+                    b"application/epub+zip".as_slice(),
+                    0,
+                ),
+                (b"META-INF/container.xml".as_slice(), PAYLOAD, 8),
+            ],
+            Some("epub"),
+        ),
+        (
+            [
+                (
+                    b"mimetype".as_slice(),
+                    b"application/otherzip".as_slice(),
+                    0,
+                ),
+                (b"META-INF/container.xml".as_slice(), PAYLOAD, 8),
+            ],
+            None,
+        ),
+        (
+            [
+                (
+                    b"mimetype".as_slice(),
+                    b"application/epub+zip".as_slice(),
+                    8,
+                ),
+                (b"META-INF/container.xml".as_slice(), PAYLOAD, 8),
+            ],
+            None,
+        ),
+    ] {
+        let (input, _) = zip(&entries);
+        let (work, report) = analyze(&input, Limits::default());
+        assert_eq!(finding(&report, "zip").profile, profile);
+        let members: Vec<_> = report
+            .findings
+            .iter()
+            .filter(|f| f.format == "zip-entry")
+            .collect();
+        assert_eq!(members.len(), 2);
+        assert_eq!(
+            artifact(&work, &report, members[1].output.unwrap()),
+            PAYLOAD
+        );
+    }
+}
+
+#[test]
 fn decodes_bzip2_and_zstd_zip_members() {
     let second = b"A different payload";
     let (archive, _) = zip(&[(b"bzip2", PAYLOAD, 12), (b"zstd", second, 93)]);
