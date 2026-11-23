@@ -3,6 +3,7 @@ mod codec;
 mod compound;
 mod disk;
 mod executable;
+mod fat;
 mod hexdump;
 mod image;
 mod jpeg;

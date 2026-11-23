@@ -507,6 +507,56 @@ fn validates_an_embedded_cabinet_and_its_declared_extent() {
 }
 
 #[test]
+fn extracts_named_files_from_fat12_fat16_and_fat32_partitions() {
+    use std::io::Cursor;
+
+    let start = 2048;
+    for (kind, name, bytes) in [
+        (fatfs::FatType::Fat12, "fat12", 2 * 1024 * 1024),
+        (fatfs::FatType::Fat16, "fat16", 6 * 1024 * 1024),
+        (fatfs::FatType::Fat32, "fat32", 35 * 1024 * 1024),
+    ] {
+        let mut disk = vec![0; bytes + start];
+        disk[510..512].copy_from_slice(b"\x55\xaa");
+        disk[450] = 0x0c;
+        put32(&mut disk, 454, (start / 512) as u32);
+        put32(&mut disk, 458, (bytes / 512) as u32);
+        fatfs::format_volume(
+            Cursor::new(&mut disk[start..]),
+            fatfs::FormatVolumeOptions::new()
+                .fat_type(kind)
+                .bytes_per_cluster(512),
+        )
+        .unwrap();
+        let fs = fatfs::FileSystem::new(Cursor::new(&mut disk[start..]), fatfs::FsOptions::new())
+            .unwrap();
+        fs.root_dir()
+            .create_dir("Config")
+            .unwrap()
+            .create_file("Long payload.txt")
+            .unwrap()
+            .write_all(PAYLOAD)
+            .unwrap();
+        fs.unmount().unwrap();
+        let (work, report) = analyze(&disk, Limits::default());
+        let volume = finding(&report, "fat");
+        assert_eq!(volume.status, Status::Complete);
+        assert_eq!(volume.profile, Some(name));
+        assert_eq!(
+            volume.span,
+            Some(Span {
+                offset: start as u64,
+                length: bytes as u64
+            })
+        );
+        let file = finding(&report, "fat-entry");
+        assert_eq!(file.name.as_deref(), Some("Config/Long payload.txt"));
+        assert_eq!(file.container_offset, Some(start as u64));
+        assert_eq!(artifact(&work, &report, file.output.unwrap()), PAYLOAD);
+    }
+}
+
+#[test]
 fn maps_mbr_and_uses_gpt_backup_when_the_primary_is_erased() {
     const SECTOR: usize = 512;
     let mut disk = vec![0; 128 * SECTOR];

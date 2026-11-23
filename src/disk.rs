@@ -29,7 +29,17 @@ impl Engine<'_> {
     ) -> io::Result<()> {
         let table = match probe(file, size, &mut self.budget) {
             Ok(Some(table)) => table,
-            Ok(None) => return Ok(()),
+            Ok(None) => {
+                return self.extract_fat(
+                    id,
+                    file,
+                    Span {
+                        offset: 0,
+                        length: size,
+                    },
+                    None,
+                );
+            }
             Err(error) => {
                 let mut finding = Finding::new(id, "partition-table", 0);
                 finding.failed(error)?;
@@ -67,6 +77,9 @@ impl Engine<'_> {
                     .push("partition range is inside the source image");
             }
             self.report.findings.push(finding);
+            if !partition.extended {
+                self.extract_fat(id, file, partition.location, Some(0))?;
+            }
         }
         Ok(())
     }
