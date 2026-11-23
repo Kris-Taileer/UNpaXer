@@ -763,8 +763,8 @@ impl Engine<'_> {
                     self.extract_tar(id, input, size, offset, covered)?;
                     None
                 }
-                Format::Archive { seven } => {
-                    self.extract_native_archive(id, input, size, offset, seven)?
+                Format::Archive(kind) => {
+                    self.extract_native_archive(id, input, size, offset, kind)?
                 }
                 Format::Wrp => self.extract_wrp(id, input, size, offset, false)?,
                 Format::Stream(codec) => self.extract_stream(id, input, size, offset, codec)?,
@@ -1015,10 +1015,14 @@ impl Engine<'_> {
         input: &mut File,
         size: u64,
         offset: u64,
-        seven: bool,
+        kind: archive::Kind,
     ) -> io::Result<Option<Span>> {
-        let mut finding = Finding::new(id, if seven { "7z" } else { "rar" }, offset);
-        let (kind, span) = match archive::probe(input, offset, size, seven, &mut self.budget) {
+        let format = match kind {
+            archive::Kind::Rar4 => "rar",
+            _ => kind.name(),
+        };
+        let mut finding = Finding::new(id, format, offset);
+        let (kind, span) = match archive::probe(input, offset, size, kind, &mut self.budget) {
             Ok(value) => value,
             Err(error) => {
                 finding.failed(error)?;
@@ -1028,9 +1032,11 @@ impl Engine<'_> {
         };
         finding.format = kind.name();
         finding.span = Some(span);
-        finding
-            .evidence
-            .push("archive header checksums and byte range verified");
+        finding.evidence.push(match kind {
+            archive::Kind::Ar | archive::Kind::Deb => "AR member headers and byte ranges verified",
+            archive::Kind::Cpio => "CPIO member ranges and available checksums verified",
+            _ => "archive header checksums and byte range verified",
+        });
         self.extract_from_native_reader(id, input, kind, span, finding)
     }
 
@@ -1456,8 +1462,13 @@ impl Engine<'_> {
                 Ok((image.span.length as usize, image.kind.extension()))
             }
             stego::Payload::Archive { seven } => {
+                let format = if seven {
+                    archive::Kind::Seven
+                } else {
+                    archive::Kind::Rar4
+                };
                 let (kind, span) =
-                    archive::probe(&mut temporary, 0, length, seven, &mut self.budget)?;
+                    archive::probe(&mut temporary, 0, length, format, &mut self.budget)?;
                 let mut source = archive::ArchiveInput::new(&mut temporary, span, &self.budget);
                 let entry = source.reader(kind).and_then(|mut reader| reader.next());
                 self.budget.decoder_left = source.remaining();

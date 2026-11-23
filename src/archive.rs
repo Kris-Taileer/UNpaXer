@@ -6,6 +6,9 @@ use std::time::{Duration, Instant};
 
 use crate::{Budget, Problem, Span, invalid, le16, le32, read_at};
 
+mod records;
+pub(crate) use records::{AR, CPIO_CRC, CPIO_HEADER_LEN, NEWC};
+
 pub(crate) const SEVEN: &[u8] = b"7z\xbc\xaf\x27\x1c";
 pub(crate) const RAR: &[u8] = b"Rar!\x1a\x07";
 pub(crate) const MAX_INPUT: u64 = 64 * 1024 * 1024;
@@ -19,6 +22,9 @@ pub(crate) enum Kind {
     Rar4,
     Rar5,
     Tar,
+    Ar,
+    Deb,
+    Cpio,
 }
 
 impl Kind {
@@ -28,6 +34,9 @@ impl Kind {
             Self::Rar4 => "rar4",
             Self::Rar5 => "rar5",
             Self::Tar => "tar",
+            Self::Ar => "ar",
+            Self::Deb => "deb",
+            Self::Cpio => "cpio",
         }
     }
 
@@ -37,6 +46,9 @@ impl Kind {
             Self::Rar4 => "rar4-entry",
             Self::Rar5 => "rar5-entry",
             Self::Tar => "tar-entry",
+            Self::Ar => "ar-entry",
+            Self::Deb => "deb-entry",
+            Self::Cpio => "cpio-entry",
         }
     }
 }
@@ -45,7 +57,7 @@ pub(crate) fn probe(
     file: &mut File,
     start: u64,
     end: u64,
-    seven: bool,
+    kind: Kind,
     budget: &mut Budget,
 ) -> Result<(Kind, Span), Problem> {
     let mut source = Source {
@@ -54,15 +66,19 @@ pub(crate) fn probe(
         length: end - start,
         budget,
     };
-    let (kind, length) = if seven {
-        (Kind::Seven, seven_span(&mut source)?)
-    } else {
-        let magic = source.read::<7>(0)?;
-        match magic[6] {
-            0 => (Kind::Rar4, rar4_span(&mut source)?),
-            1 if source.read::<1>(7)? == [0] => (Kind::Rar5, rar5_span(&mut source)?),
-            _ => return Err(invalid("invalid RAR archive signature")),
+    let (kind, length) = match kind {
+        Kind::Seven => (Kind::Seven, seven_span(&mut source)?),
+        Kind::Rar4 | Kind::Rar5 => {
+            let magic = source.read::<7>(0)?;
+            match magic[6] {
+                0 => (Kind::Rar4, rar4_span(&mut source)?),
+                1 if source.read::<1>(7)? == [0] => (Kind::Rar5, rar5_span(&mut source)?),
+                _ => return Err(invalid("invalid RAR archive signature")),
+            }
         }
+        Kind::Ar => records::ar(&mut source)?,
+        Kind::Cpio => (Kind::Cpio, records::cpio(&mut source)?),
+        Kind::Tar | Kind::Deb => return Err(invalid("unexpected native archive probe kind")),
     };
     Ok((
         kind,
@@ -271,6 +287,8 @@ unsafe extern "C" {
     fn archive_read_support_format_rar(handle: *mut Handle) -> c_int;
     fn archive_read_support_format_rar5(handle: *mut Handle) -> c_int;
     fn archive_read_support_format_tar(handle: *mut Handle) -> c_int;
+    fn archive_read_support_format_ar(handle: *mut Handle) -> c_int;
+    fn archive_read_support_format_cpio(handle: *mut Handle) -> c_int;
     fn archive_read_set_seek_callback(handle: *mut Handle, seek: SeekCallback) -> c_int;
     fn archive_read_open2(
         handle: *mut Handle,
@@ -436,6 +454,8 @@ impl<'source, 'file> Reader<'source, 'file> {
                 Kind::Rar4 => archive_read_support_format_rar(handle),
                 Kind::Rar5 => archive_read_support_format_rar5(handle),
                 Kind::Tar => archive_read_support_format_tar(handle),
+                Kind::Ar | Kind::Deb => archive_read_support_format_ar(handle),
+                Kind::Cpio => archive_read_support_format_cpio(handle),
             }
         };
         if selection != 0 {

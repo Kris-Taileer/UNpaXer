@@ -18,7 +18,7 @@ pub(crate) enum Format {
     ZipEnd,
     ZipLocal,
     Tar,
-    Archive { seven: bool },
+    Archive(archive::Kind),
     Wrp,
     Stream(Codec),
     Hexdump,
@@ -41,14 +41,17 @@ pub(crate) struct Candidate {
     pub format: Format,
 }
 
-static FINDERS: LazyLock<[(Finder<'static>, Format); 12]> = LazyLock::new(|| {
+static FINDERS: LazyLock<[(Finder<'static>, Format); 15]> = LazyLock::new(|| {
     use Format::*;
     [
         (Finder::new(zip::END), ZipEnd),
         (Finder::new(zip::LOCAL), ZipLocal),
         (Finder::new(tar::MAGIC), Tar),
-        (Finder::new(archive::SEVEN), Archive { seven: true }),
-        (Finder::new(archive::RAR), Archive { seven: false }),
+        (Finder::new(archive::SEVEN), Archive(archive::Kind::Seven)),
+        (Finder::new(archive::RAR), Archive(archive::Kind::Rar4)),
+        (Finder::new(archive::AR), Archive(archive::Kind::Ar)),
+        (Finder::new(archive::NEWC), Archive(archive::Kind::Cpio)),
+        (Finder::new(archive::CPIO_CRC), Archive(archive::Kind::Cpio)),
         (Finder::new(wrp::MAGIC), Wrp),
         (
             Finder::new(GZIP),
@@ -76,7 +79,7 @@ static IMAGE_FINDERS: LazyLock<Vec<Finder<'static>>> = LazyLock::new(|| {
 });
 
 const fn scan_overlap() -> usize {
-    let mut width = XZ_MAGIC.len();
+    let mut width = archive::CPIO_HEADER_LEN;
     let mut index = 0;
     while index < image::SIGNATURES.len() {
         let signature = &image::SIGNATURES[index];
@@ -211,9 +214,21 @@ fn search_segment(
     let base = base + origin as u64;
     let mut hits = Vec::new();
     for (finder, format) in FINDERS.iter() {
-        let width = finder.needle().len();
+        let cpio = matches!(format, Format::Archive(archive::Kind::Cpio));
+        let width = if cpio {
+            archive::CPIO_HEADER_LEN
+        } else {
+            finder.needle().len()
+        };
         for found in finder.find_iter(block) {
-            if found + width <= carry {
+            if found + width <= carry || found + width > block.len() {
+                continue;
+            }
+            if cpio
+                && !block[found + finder.needle().len()..found + width]
+                    .iter()
+                    .all(u8::is_ascii_hexdigit)
+            {
                 continue;
             }
             let mut offset = base + found as u64;

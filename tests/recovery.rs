@@ -412,6 +412,118 @@ fn finds_images_in_zip_entry_comments() {
 }
 
 #[test]
+fn extracts_debian_ar_members_then_recurses_into_the_tar_payload() {
+    let control = gzip(&tar(b"control", b"Package: fixture\n"));
+    let data = xz(&tar(b"config.txt", PAYLOAD));
+    let mut archive = b"!<arch>\n".to_vec();
+    for (name, bytes) in [
+        ("debian-binary", b"2.0\n".as_slice()),
+        ("control.tar.gz", control.as_slice()),
+        ("data.tar.xz", data.as_slice()),
+    ] {
+        archive.extend_from_slice(
+            format!(
+                "{name:<16}{:<12}{:<6}{:<6}{:<8}{:<10}\x60\n",
+                0,
+                0,
+                0,
+                "100644",
+                bytes.len()
+            )
+            .as_bytes(),
+        );
+        archive.extend_from_slice(bytes);
+        if bytes.len() % 2 != 0 {
+            archive.push(b'\n');
+        }
+    }
+    let prefix = b"carrier";
+    let mut input = prefix.to_vec();
+    input.extend_from_slice(&archive);
+    input.extend_from_slice(b"trailing bytes");
+    let (work, report) = analyze(&input, Limits::default());
+    assert_eq!(
+        finding(&report, "deb").span,
+        Some(Span {
+            offset: prefix.len() as u64,
+            length: archive.len() as u64,
+        })
+    );
+    assert_eq!(finding(&report, "deb").status, Status::Complete);
+    let named = |name: &str| {
+        report
+            .findings
+            .iter()
+            .find(|f| f.name.as_deref() == Some(name))
+            .unwrap()
+    };
+    assert_eq!(
+        named("data.tar.xz").container_offset,
+        Some(prefix.len() as u64)
+    );
+    let xz = finding(&report, "xz");
+    assert_eq!(Some(xz.source), named("data.tar.xz").output);
+    assert_eq!(Some(named("config.txt").source), xz.output);
+    assert_eq!(
+        artifact(&work, &report, named("config.txt").output.unwrap()),
+        PAYLOAD
+    );
+}
+
+#[test]
+fn extracts_newc_initramfs_and_rejects_incorrect_cpio_checksums() {
+    let mut archive = Vec::new();
+    for (index, (name, data)) in [("config", PAYLOAD), ("TRAILER!!!", b"".as_slice())]
+        .into_iter()
+        .enumerate()
+    {
+        archive.extend_from_slice(b"070702");
+        let checksum: u32 = data.iter().map(|&byte| u32::from(byte)).sum();
+        for field in [
+            index as u32 + 1,
+            0o100644,
+            0,
+            0,
+            1,
+            0,
+            data.len() as u32,
+            0,
+            0,
+            0,
+            0,
+            name.len() as u32 + 1,
+            checksum,
+        ] {
+            archive.extend_from_slice(format!("{field:08x}").as_bytes());
+        }
+        archive.extend_from_slice(name.as_bytes());
+        archive.resize((archive.len() + 1).next_multiple_of(4), 0);
+        archive.extend_from_slice(data);
+        archive.resize(archive.len().next_multiple_of(4), 0);
+    }
+    let (work, report) = analyze(&gzip(&archive), Limits::default());
+    let cpio = finding(&report, "cpio");
+    assert_eq!(Some(cpio.source), finding(&report, "gzip").output);
+    assert_eq!(
+        cpio.span,
+        Some(Span {
+            offset: 0,
+            length: archive.len() as u64
+        })
+    );
+    assert_eq!(cpio.status, Status::Complete);
+    let entry = finding(&report, "cpio-entry");
+    assert_eq!(entry.name.as_deref(), Some("config"));
+    assert_eq!(artifact(&work, &report, entry.output.unwrap()), PAYLOAD);
+
+    let data_offset = (110usize + b"config\0".len()).next_multiple_of(4);
+    archive[data_offset] ^= 1;
+    let (_, report) = analyze(&archive, Limits::default());
+    assert_eq!(finding(&report, "cpio").status, Status::Rejected);
+    assert_eq!(report.artifacts.len(), 1);
+}
+
+#[test]
 fn pax_tar_uses_extended_names_and_sizes_inside_a_carrier() {
     let prefix = b"unrelated prefix";
     let path = "directory/".repeat(12) + "example.txt";
