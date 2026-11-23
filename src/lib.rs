@@ -1031,6 +1031,17 @@ impl Engine<'_> {
         finding
             .evidence
             .push("archive header checksums and byte range verified");
+        self.extract_from_native_reader(id, input, kind, span, finding)
+    }
+
+    fn extract_from_native_reader(
+        &mut self,
+        id: usize,
+        input: &mut File,
+        kind: archive::Kind,
+        span: Span,
+        finding: Finding,
+    ) -> io::Result<Option<Span>> {
         let container = self.report.findings.len();
         self.report.findings.push(finding);
         let mut source = archive::ArchiveInput::new(input, span, &self.budget);
@@ -1075,6 +1086,7 @@ impl Engine<'_> {
             let mut finding = Finding::new(id, kind.entry_name(), span.offset);
             finding.container_offset = Some(span.offset);
             finding.name = entry.name;
+            finding.link_target = entry.link_target;
             finding.detail = entry.warning;
             let result = if entry.encrypted {
                 Err(Problem::Unsupported("encrypted archive entry".into()))
@@ -1188,6 +1200,22 @@ impl Engine<'_> {
         finding
             .evidence
             .push("TAR header checksums, member ranges and two end records verified");
+        if archive.extended {
+            covered
+                .tar_headers
+                .extend(archive.entries.iter().map(|entry| entry.offset));
+            if self
+                .extract_from_native_reader(id, input, archive::Kind::Tar, archive.span, finding)?
+                .is_some()
+            {
+                for entry in archive.entries {
+                    if matches!(entry.kind, 0 | b'0' | b'S') {
+                        cover(&mut covered.data, entry.data);
+                    }
+                }
+            }
+            return Ok(());
+        }
         let container = self.report.findings.len();
         self.report.findings.push(finding);
         for entry in archive.entries {

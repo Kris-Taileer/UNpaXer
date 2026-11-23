@@ -18,6 +18,7 @@ pub(crate) enum Kind {
     Seven,
     Rar4,
     Rar5,
+    Tar,
 }
 
 impl Kind {
@@ -26,6 +27,7 @@ impl Kind {
             Self::Seven => "7z",
             Self::Rar4 => "rar4",
             Self::Rar5 => "rar5",
+            Self::Tar => "tar",
         }
     }
 
@@ -34,6 +36,7 @@ impl Kind {
             Self::Seven => "7z-entry",
             Self::Rar4 => "rar4-entry",
             Self::Rar5 => "rar5-entry",
+            Self::Tar => "tar-entry",
         }
     }
 }
@@ -267,6 +270,7 @@ unsafe extern "C" {
     fn archive_read_support_format_7zip(handle: *mut Handle) -> c_int;
     fn archive_read_support_format_rar(handle: *mut Handle) -> c_int;
     fn archive_read_support_format_rar5(handle: *mut Handle) -> c_int;
+    fn archive_read_support_format_tar(handle: *mut Handle) -> c_int;
     fn archive_read_set_seek_callback(handle: *mut Handle, seek: SeekCallback) -> c_int;
     fn archive_read_open2(
         handle: *mut Handle,
@@ -409,6 +413,7 @@ pub(crate) struct Reader<'source, 'file> {
 
 pub(crate) struct Entry {
     pub name: Option<String>,
+    pub link_target: Option<String>,
     pub regular: bool,
     pub encrypted: bool,
     pub size: Option<u64>,
@@ -430,6 +435,7 @@ impl<'source, 'file> Reader<'source, 'file> {
                 Kind::Seven => archive_read_support_format_7zip(handle),
                 Kind::Rar4 => archive_read_support_format_rar(handle),
                 Kind::Rar5 => archive_read_support_format_rar5(handle),
+                Kind::Tar => archive_read_support_format_tar(handle),
             }
         };
         if selection != 0 {
@@ -486,12 +492,15 @@ impl<'source, 'file> Reader<'source, 'file> {
             if name.is_null() {
                 name = archive_entry_pathname(entry);
             }
+            let symbolic = archive_entry_symlink(entry);
+            let hard = archive_entry_hardlink(entry);
+            let link = if symbolic.is_null() { hard } else { symbolic };
             Entry {
                 name: (!name.is_null())
                     .then(|| CStr::from_ptr(name).to_string_lossy().into_owned()),
-                regular: archive_entry_filetype(entry) == 0o100000
-                    && archive_entry_symlink(entry).is_null()
-                    && archive_entry_hardlink(entry).is_null(),
+                link_target: (!link.is_null())
+                    .then(|| CStr::from_ptr(link).to_string_lossy().into_owned()),
+                regular: archive_entry_filetype(entry) == 0o100000 && link.is_null(),
                 encrypted: archive_entry_is_encrypted(entry) > 0,
                 size: (archive_entry_size_is_set(entry) != 0)
                     .then(|| u64::try_from(archive_entry_size(entry)).ok())

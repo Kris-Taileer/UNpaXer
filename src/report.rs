@@ -110,6 +110,8 @@ pub struct Finding {
     pub span: Option<Span>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link_target: Option<String>,
     pub status: Status,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output: Option<usize>,
@@ -149,6 +151,7 @@ impl Finding {
             offset,
             span: None,
             name: None,
+            link_target: None,
             status: Status::Complete,
             output: None,
             intermediate: None,

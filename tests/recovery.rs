@@ -412,6 +412,100 @@ fn finds_images_in_zip_entry_comments() {
 }
 
 #[test]
+fn pax_tar_uses_extended_names_and_sizes_inside_a_carrier() {
+    let prefix = b"unrelated prefix";
+    let path = "directory/".repeat(12) + "example.txt";
+    let mut input = prefix.to_vec();
+    let attributes =
+        format!("{} path={path}\n", path.len() + 10) + &format!("11 size={}\n", PAYLOAD.len());
+    let mut extended = tar(b"PaxHeader", attributes.as_bytes());
+    extended.truncate(extended.len() - 1024);
+    extended[156] = b'x';
+    tar_checksum(&mut extended[..512]);
+    input.extend_from_slice(&extended);
+    let mut member = tar(b"placeholder", PAYLOAD);
+    member[124..136].copy_from_slice(b"00000000000\0");
+    tar_checksum(&mut member[..512]);
+    input.extend_from_slice(&member);
+    let end = input.len();
+    input.extend_from_slice(b"unrelated suffix");
+
+    let (work, report) = analyze(&input, Limits::default());
+    let archive = finding(&report, "tar");
+    assert_eq!(archive.status, Status::Complete);
+    assert_eq!(
+        archive.span,
+        Some(Span {
+            offset: prefix.len() as u64,
+            length: (end - prefix.len()) as u64
+        })
+    );
+    let entry = finding(&report, "tar-entry");
+    assert_eq!(entry.name.as_deref(), Some(path.as_str()));
+    assert_eq!(entry.container_offset, Some(prefix.len() as u64));
+    assert_eq!(artifact(&work, &report, entry.output.unwrap()), PAYLOAD);
+    let (_, truncated) = analyze(&input[..end - 1], Limits::default());
+    assert_eq!(finding(&truncated, "tar").status, Status::Rejected);
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "requires GNU tar to write legacy and PAX sparse archives"]
+fn gnu_tar_restores_sparse_bytes_long_names_and_link_targets() {
+    use std::io::{Seek, SeekFrom};
+    use std::os::unix::fs::symlink;
+
+    let work = tempfile::tempdir().unwrap();
+    let path = "s".repeat(120);
+    let mut sparse = fs::File::create(work.path().join(&path)).unwrap();
+    let mut expected = vec![0; 768 * 1024];
+    for offset in (0..expected.len()).step_by(24 * 1024) {
+        sparse.seek(SeekFrom::Start(offset as u64)).unwrap();
+        sparse.write_all(PAYLOAD).unwrap();
+        expected[offset..offset + PAYLOAD.len()].copy_from_slice(PAYLOAD);
+    }
+    sparse.set_len(expected.len() as u64).unwrap();
+    symlink(&path, work.path().join("long-link")).unwrap();
+    fs::write(work.path().join("neighbor"), b"next file").unwrap();
+
+    for flags in [
+        vec!["--format=gnu"],
+        vec!["--format=pax", "--sparse-version=0.0"],
+        vec!["--format=pax", "--sparse-version=0.1"],
+        vec!["--format=pax", "--sparse-version=1.0"],
+    ] {
+        let output = Command::new("tar")
+            .current_dir(work.path())
+            .args(flags)
+            .args(["--sparse", "-cf", "-", &path, "long-link", "neighbor"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", output.stderr);
+        let (work, report) = analyze(&output.stdout, Limits::default());
+        assert_eq!(finding(&report, "tar").status, Status::Complete);
+        let named = |name: &str| {
+            report
+                .findings
+                .iter()
+                .find(|f| f.name.as_deref() == Some(name))
+                .unwrap()
+        };
+        assert_eq!(
+            artifact(&work, &report, named(&path).output.unwrap()),
+            expected
+        );
+        assert_eq!(
+            named("long-link").link_target.as_deref(),
+            Some(path.as_str())
+        );
+        assert_eq!(
+            artifact(&work, &report, named("neighbor").output.unwrap()),
+            b"next file"
+        );
+    }
+}
+
+#[test]
 fn stored_containers_recurse_from_the_outer_member_once() {
     let (inner_zip, _) = zip(&[(b"note.txt", PAYLOAD, 8)]);
     let inner_tar = tar(b"note.txt", PAYLOAD);
@@ -1410,15 +1504,19 @@ fn tar(name: &[u8], payload: &[u8]) -> Vec<u8> {
     let mut header = [0; 512];
     header[..name.len()].copy_from_slice(name);
     header[124..136].copy_from_slice(format!("{:011o}\0", payload.len()).as_bytes());
-    header[148..156].fill(b' ');
     header[156] = b'0';
     header[257..265].copy_from_slice(b"ustar\x0000");
-    let checksum: u32 = header.iter().map(|&byte| u32::from(byte)).sum();
-    header[148..156].copy_from_slice(format!("{checksum:06o}\0 ").as_bytes());
+    tar_checksum(&mut header);
     let mut archive = header.to_vec();
     archive.extend(payload);
     archive.resize(archive.len().next_multiple_of(512) + 1024, 0);
     archive
+}
+
+fn tar_checksum(header: &mut [u8]) {
+    header[148..156].fill(b' ');
+    let checksum: u32 = header.iter().map(|&byte| u32::from(byte)).sum();
+    header[148..156].copy_from_slice(format!("{checksum:06o}\0 ").as_bytes());
 }
 
 fn put16(bytes: &mut [u8], offset: usize, value: u16) {
