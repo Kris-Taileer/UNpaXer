@@ -507,6 +507,64 @@ fn validates_an_embedded_cabinet_and_its_declared_extent() {
 }
 
 #[test]
+fn maps_mbr_and_uses_gpt_backup_when_the_primary_is_erased() {
+    const SECTOR: usize = 512;
+    let mut disk = vec![0; 128 * SECTOR];
+    disk[510..512].copy_from_slice(b"\x55\xaa");
+    disk[450] = 0x0c;
+    put32(&mut disk, 454, 40);
+    put32(&mut disk, 458, 16);
+    let expected = Span {
+        offset: 40 * SECTOR as u64,
+        length: 16 * SECTOR as u64,
+    };
+    let (_, report) = analyze(&disk, Limits::default());
+    assert_eq!(finding(&report, "mbr").status, Status::Complete);
+    assert_eq!(finding(&report, "partition").span, Some(expected));
+
+    disk[450] = 0xee;
+    put32(&mut disk, 454, 1);
+    put32(&mut disk, 458, 127);
+    let mut entries = vec![0; 128 * 128];
+    entries[0] = 1;
+    entries[16] = 2;
+    entries[32..40].copy_from_slice(&40u64.to_le_bytes());
+    entries[40..48].copy_from_slice(&55u64.to_le_bytes());
+    for (index, code) in "Data".encode_utf16().enumerate() {
+        put16(&mut entries, 56 + 2 * index, code);
+    }
+    for (position, other, array) in [(1u64, 127u64, 2u64), (127, 1, 95)] {
+        let start = array as usize * SECTOR;
+        disk[start..start + entries.len()].copy_from_slice(&entries);
+        let start = position as usize * SECTOR;
+        let header = &mut disk[start..start + SECTOR];
+        header[..8].copy_from_slice(b"EFI PART");
+        put32(header, 8, 0x1_0000);
+        put32(header, 12, 92);
+        header[24..32].copy_from_slice(&position.to_le_bytes());
+        header[32..40].copy_from_slice(&other.to_le_bytes());
+        header[40..48].copy_from_slice(&34u64.to_le_bytes());
+        header[48..56].copy_from_slice(&94u64.to_le_bytes());
+        header[56] = 1;
+        header[72..80].copy_from_slice(&array.to_le_bytes());
+        put32(header, 80, 128);
+        put32(header, 84, 128);
+        put32(header, 88, crc32fast::hash(&entries));
+        put32(header, 16, crc32fast::hash(&header[..92]));
+    }
+    for source in [1, 127] {
+        let (_, report) = analyze(&disk, Limits::default());
+        assert_eq!(finding(&report, "gpt").status, Status::Complete);
+        assert_eq!(finding(&report, "gpt").offset, source * SECTOR as u64);
+        assert_eq!(finding(&report, "partition").name.as_deref(), Some("Data"));
+        assert_eq!(finding(&report, "partition").span, Some(expected));
+        disk[source as usize * SECTOR] = 0;
+    }
+    let (_, report) = analyze(&disk, Limits::default());
+    assert_eq!(finding(&report, "partition-table").status, Status::Rejected);
+}
+
+#[test]
 #[ignore = "requires mkisofs to generate an ISO with Rock Ridge and Joliet"]
 fn extracts_an_embedded_iso_and_follows_its_nested_archive() {
     let work = tempfile::tempdir().unwrap();

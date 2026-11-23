@@ -1,6 +1,7 @@
 mod archive;
 mod codec;
 mod compound;
+mod disk;
 mod executable;
 mod hexdump;
 mod image;
@@ -322,6 +323,9 @@ impl Engine<'_> {
             self.extract_upx(id, input, size, exe.kind, marker, exe.upx_pe)?;
         }
         let mut covered = Coverage::default();
+        if !is_executable {
+            self.describe_partitions(id, input, size)?;
+        }
         self.extract_candidates(id, input, size, candidates.hits, &mut covered)?;
         let covered = &mut covered.data;
         if !is_executable
