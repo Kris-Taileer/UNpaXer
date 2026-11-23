@@ -1610,6 +1610,70 @@ fn new_streams_reject_truncation_and_checksum_corruption() {
 }
 
 #[test]
+fn extracts_riff_and_rf64_wave_samples_with_exact_boundaries() {
+    for rf64 in [false, true] {
+        let mut wave = if rf64 {
+            b"RF64".to_vec()
+        } else {
+            b"RIFF".to_vec()
+        };
+        wave.extend_from_slice(&[0; 4]);
+        wave.extend_from_slice(b"WAVE");
+        if rf64 {
+            put32(&mut wave, 4, u32::MAX);
+            wave.extend_from_slice(b"ds64");
+            wave.extend_from_slice(&28u32.to_le_bytes());
+            wave.extend_from_slice(&0u64.to_le_bytes());
+            wave.extend_from_slice(&(PAYLOAD.len() as u64).to_le_bytes());
+            wave.extend_from_slice(&(PAYLOAD.len() as u64).to_le_bytes());
+            wave.extend_from_slice(&0u32.to_le_bytes());
+        }
+        wave.extend_from_slice(b"fmt \x10\0\0\0");
+        wave.extend_from_slice(&1u16.to_le_bytes());
+        wave.extend_from_slice(&1u16.to_le_bytes());
+        wave.extend_from_slice(&8000u32.to_le_bytes());
+        wave.extend_from_slice(&8000u32.to_le_bytes());
+        wave.extend_from_slice(&1u16.to_le_bytes());
+        wave.extend_from_slice(&8u16.to_le_bytes());
+        wave.extend_from_slice(b"data");
+        let data_size = if rf64 { u32::MAX } else { PAYLOAD.len() as u32 };
+        wave.extend_from_slice(&data_size.to_le_bytes());
+        let start = wave.len();
+        wave.extend_from_slice(PAYLOAD);
+        wave.resize(wave.len().next_multiple_of(2), 0);
+        let length = (wave.len() - 8) as u64;
+        if rf64 {
+            wave[20..28].copy_from_slice(&length.to_le_bytes());
+        } else {
+            put32(&mut wave, 4, length as u32);
+        }
+        let mut input = b"prefix".to_vec();
+        let offset = input.len() as u64;
+        input.extend_from_slice(&wave);
+        input.extend_from_slice(b"suffix");
+        let (work, report) = analyze(&input, Limits::default());
+        assert_eq!(
+            finding(&report, "wave").span,
+            Some(Span {
+                offset,
+                length: wave.len() as u64
+            })
+        );
+        let samples = finding(&report, "wave-data");
+        assert_eq!(
+            samples.span,
+            Some(Span {
+                offset: offset + start as u64,
+                length: PAYLOAD.len() as u64,
+            })
+        );
+        assert_eq!(artifact(&work, &report, samples.output.unwrap()), PAYLOAD);
+        let (_, report) = analyze(&wave[..wave.len() - 1], Limits::default());
+        assert_eq!(finding(&report, "wave").status, Status::Rejected);
+    }
+}
+
+#[test]
 fn reports_exact_cover_art_ranges_in_id3_and_flac() {
     let picture = png(1, 1, &zlib(&[0, 1, 2, 3]));
     let mut apic = b"\x03image/png\0\x03front\0".to_vec();

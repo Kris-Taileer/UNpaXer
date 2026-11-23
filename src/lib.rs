@@ -807,6 +807,10 @@ impl Engine<'_> {
                     self.extract_media_metadata(id, input, size, offset, format, covered)?;
                     None
                 }
+                Format::Wave => {
+                    self.extract_wave(id, input, size, offset, covered)?;
+                    None
+                }
                 Format::Image(kind) => {
                     self.extract_image(id, input, size, offset, kind, covered)?
                 }

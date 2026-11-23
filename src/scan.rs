@@ -29,6 +29,7 @@ pub(crate) enum Format {
     Compound,
     Rpm,
     Media(media::Format),
+    Wave,
     Image(image::Kind),
 }
 
@@ -48,7 +49,7 @@ pub(crate) struct Candidate {
     pub format: Format,
 }
 
-static FINDERS: LazyLock<[(Finder<'static>, Format); 24]> = LazyLock::new(|| {
+static FINDERS: LazyLock<[(Finder<'static>, Format); 25]> = LazyLock::new(|| {
     use Format::*;
     [
         (Finder::new(zip::END), ZipEnd),
@@ -67,6 +68,7 @@ static FINDERS: LazyLock<[(Finder<'static>, Format); 24]> = LazyLock::new(|| {
         (Finder::new(rpm::MAGIC), Rpm),
         (Finder::new(media::ID3), Media(media::Format::Id3)),
         (Finder::new(media::FLAC), Media(media::Format::Flac)),
+        (Finder::new(media::wave::MARKER), Wave),
         (Finder::new(archive::NEWC), Archive(archive::Kind::Cpio)),
         (Finder::new(archive::CPIO_CRC), Archive(archive::Kind::Cpio)),
         (Finder::new(wrp::MAGIC), Wrp),
@@ -272,6 +274,12 @@ fn search_segment(source: &[u8], start: usize, end: usize, base: u64, limit: usi
             let displacement = match format {
                 Format::Tar => tar::MAGIC_OFFSET,
                 Format::Archive(archive::Kind::Iso) => archive::ISO_MARKER_OFFSET,
+                Format::Wave => {
+                    if found < 8 || !matches!(&block[found - 8..found - 4], b"RIFF" | b"RF64") {
+                        continue;
+                    }
+                    8
+                }
                 _ => 0,
             };
             let Some(offset) = (base + found as u64).checked_sub(displacement) else {

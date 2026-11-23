@@ -3,6 +3,8 @@ use std::io::{self, Read, Seek, SeekFrom};
 
 use crate::{Codec, Coverage, Engine, Finding, Problem, Span, Status, image, invalid, range};
 
+pub(crate) mod wave;
+
 pub(crate) const ID3: &[u8] = b"ID3";
 pub(crate) const FLAC: &[u8] = b"fLaC";
 const METADATA_LIMIT: u64 = 16 * 1024 * 1024;
