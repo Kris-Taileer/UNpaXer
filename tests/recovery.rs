@@ -412,6 +412,49 @@ fn finds_images_in_zip_entry_comments() {
 }
 
 #[test]
+fn validates_an_embedded_cabinet_and_its_declared_extent() {
+    let name = b"config.txt\0";
+    let records = 44 + 16 + name.len();
+    let mut archive = vec![0; records + 8];
+    archive[..4].copy_from_slice(b"MSCF");
+    let length = (archive.len() + PAYLOAD.len()) as u32;
+    put32(&mut archive, 8, length);
+    put32(&mut archive, 16, 44);
+    archive[24..26].copy_from_slice(&[3, 1]);
+    put16(&mut archive, 26, 1);
+    put16(&mut archive, 28, 1);
+    put32(&mut archive, 36, records as u32);
+    put16(&mut archive, 40, 1);
+    put32(&mut archive, 44, PAYLOAD.len() as u32);
+    archive[60..records].copy_from_slice(name);
+    put16(&mut archive, records + 4, PAYLOAD.len() as u16);
+    put16(&mut archive, records + 6, PAYLOAD.len() as u16);
+    archive.extend_from_slice(PAYLOAD);
+    let mut input = b"carrier".to_vec();
+    let start = input.len() as u64;
+    input.extend_from_slice(&archive);
+    input.extend_from_slice(b"unrelated suffix");
+    let (work, report) = analyze(&input, Limits::default());
+    assert_eq!(
+        finding(&report, "cab").span,
+        Some(Span {
+            offset: start,
+            length: u64::from(length),
+        })
+    );
+    let member = finding(&report, "cab-entry");
+    assert_eq!(member.name.as_deref(), Some("config.txt"));
+    assert_eq!(member.status, Status::Complete);
+    assert_eq!(artifact(&work, &report, member.output.unwrap()), PAYLOAD);
+
+    let (_, report) = analyze(&archive[..archive.len() - 1], Limits::default());
+    assert_eq!(finding(&report, "cab").status, Status::Rejected);
+    put16(&mut archive, 30, 2);
+    let (_, report) = analyze(&archive, Limits::default());
+    assert_eq!(finding(&report, "cab").status, Status::Unsupported);
+}
+
+#[test]
 fn extracts_debian_ar_members_then_recurses_into_the_tar_payload() {
     let control = gzip(&tar(b"control", b"Package: fixture\n"));
     let data = xz(&tar(b"config.txt", PAYLOAD));

@@ -1035,6 +1035,7 @@ impl Engine<'_> {
         finding.evidence.push(match kind {
             archive::Kind::Ar | archive::Kind::Deb => "AR member headers and byte ranges verified",
             archive::Kind::Cpio => "CPIO member ranges and available checksums verified",
+            archive::Kind::Cab => "Cabinet header and declared byte range checked",
             _ => "archive header checksums and byte range verified",
         });
         self.extract_from_native_reader(id, input, kind, span, finding)

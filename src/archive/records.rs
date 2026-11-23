@@ -1,10 +1,37 @@
 use super::{Kind, Source};
-use crate::{Problem, invalid};
+use crate::{Problem, invalid, le16, le32};
 
 pub(crate) const AR: &[u8] = b"!<arch>\n";
 pub(crate) const NEWC: &[u8] = b"070701";
 pub(crate) const CPIO_CRC: &[u8] = b"070702";
 pub(crate) const CPIO_HEADER_LEN: usize = 110;
+pub(crate) const CAB: &[u8] = b"MSCF";
+
+pub(super) fn cab(source: &mut Source<'_>) -> Result<u64, Problem> {
+    let header = source.read::<36>(0)?;
+    let length = u64::from(le32(&header, 8));
+    let files = u64::from(le32(&header, 16));
+    let folders = u64::from(le16(&header, 26));
+    let count = u64::from(le16(&header, 28));
+    let flags = le16(&header, 30);
+    if &header[..4] != CAB
+        || le32(&header, 4) != 0
+        || le32(&header, 12) != 0
+        || le32(&header, 20) != 0
+        || header[24..26] != [3, 1]
+        || count == 0
+        || folders == 0
+        || flags & !7 != 0
+        || files < 36 + 8 * folders
+        || files + 17 * count > length
+    {
+        return Err(invalid("invalid Cabinet header or table bounds"));
+    }
+    if flags & 3 != 0 {
+        return Err(Problem::Unsupported("multi-volume Cabinet".into()));
+    }
+    source.end(0, length)
+}
 
 pub(super) fn ar(source: &mut Source<'_>) -> Result<(Kind, u64), Problem> {
     source.end(0, AR.len() as u64)?;
