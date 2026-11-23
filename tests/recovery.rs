@@ -440,6 +440,76 @@ fn validates_an_embedded_cabinet_and_its_declared_extent() {
 }
 
 #[test]
+#[ignore = "requires RPM 6 rpmbuild to generate genuine v4 and v6 fixtures"]
+fn rpm_v4_yields_cpio_entries_and_v6_reports_stripped_headers() {
+    let build = tempfile::tempdir().unwrap();
+    let spec = build.path().join("fixture.spec");
+    fs::write(
+        &spec,
+        r#"Name: unpaxer-test
+Version: 1.0
+Release: 1
+Summary: RPM fixture
+License: MIT
+BuildArch: noarch
+%description
+Locally generated archive.
+%install
+mkdir -p "%{buildroot}/usr/share/unpaxer"
+printf 'verified RPM sample\n' > "%{buildroot}/usr/share/unpaxer/payload"
+%files
+/usr/share/unpaxer/payload
+"#,
+    )
+    .unwrap();
+    for version in [4, 6] {
+        let top = build.path().join(format!("v{version}"));
+        let output = Command::new("rpmbuild")
+            .arg("-bb")
+            .arg("--quiet")
+            .arg("--define")
+            .arg(format!("_topdir {}", top.display()))
+            .arg("--define")
+            .arg(format!("_rpmformat {version}"))
+            .arg(&spec)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", output.stderr);
+        let package = fs::read(top.join("RPMS/noarch/unpaxer-test-1.0-1.noarch.rpm")).unwrap();
+        let mut input = b"prefix".to_vec();
+        let offset = input.len() as u64;
+        input.extend_from_slice(&package);
+        input.extend_from_slice(b"suffix");
+        let (work, report) = analyze(&input, Limits::default());
+        let rpm = finding(&report, "rpm");
+        assert_eq!(rpm.offset, offset);
+        if version == 4 {
+            assert_eq!(rpm.status, Status::Complete);
+            assert_eq!(
+                rpm.span,
+                Some(Span {
+                    offset,
+                    length: package.len() as u64
+                })
+            );
+            let file = finding(&report, "cpio-entry");
+            assert_eq!(Some(file.source), rpm.output);
+            assert_eq!(file.name.as_deref(), Some("./usr/share/unpaxer/payload"));
+            assert_eq!(
+                artifact(&work, &report, file.output.unwrap()),
+                b"verified RPM sample\n"
+            );
+        } else {
+            assert_eq!(rpm.status, Status::Unsupported);
+            assert_eq!(
+                rpm.detail.as_deref(),
+                Some("RPM payload with stripped CPIO headers")
+            );
+        }
+    }
+}
+
+#[test]
 fn extracts_cfb_mini_streams_and_finds_a_cabinet_in_an_msi() {
     use std::io::Cursor;
 

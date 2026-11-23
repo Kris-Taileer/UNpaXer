@@ -8,6 +8,7 @@ mod jpeg;
 mod nrv;
 mod range;
 mod report;
+mod rpm;
 mod scan;
 mod stego;
 mod tar;
@@ -775,6 +776,7 @@ impl Engine<'_> {
                     self.extract_compound(id, input, offset, size)?;
                     None
                 }
+                Format::Rpm => self.extract_rpm(id, input, size, offset)?,
                 Format::Image(kind) => {
                     self.extract_image(id, input, size, offset, kind, covered)?
                 }
