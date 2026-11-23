@@ -5,6 +5,7 @@ mod executable;
 mod hexdump;
 mod image;
 mod jpeg;
+mod media;
 mod nrv;
 mod range;
 mod report;
@@ -797,6 +798,10 @@ impl Engine<'_> {
                     None
                 }
                 Format::Rpm => self.extract_rpm(id, input, size, offset)?,
+                Format::Media(format) => {
+                    self.extract_media_metadata(id, input, size, offset, format, covered)?;
+                    None
+                }
                 Format::Image(kind) => {
                     self.extract_image(id, input, size, offset, kind, covered)?
                 }

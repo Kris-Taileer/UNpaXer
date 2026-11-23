@@ -1392,6 +1392,69 @@ fn new_streams_reject_truncation_and_checksum_corruption() {
 }
 
 #[test]
+fn reports_exact_cover_art_ranges_in_id3_and_flac() {
+    let picture = png(1, 1, &zlib(&[0, 1, 2, 3]));
+    let mut apic = b"\x03image/png\0\x03front\0".to_vec();
+    apic.extend_from_slice(&picture);
+    let mut id3 = b"ID3\x03\0\0".to_vec();
+    let id3_size = apic.len() + 10;
+    id3.extend_from_slice(&[0, 0, (id3_size >> 7) as u8, (id3_size & 127) as u8]);
+    id3.extend_from_slice(b"APIC");
+    id3.extend_from_slice(&(apic.len() as u32).to_be_bytes());
+    id3.extend_from_slice(&[0, 0]);
+    id3.extend_from_slice(&apic);
+
+    let mut block = Vec::new();
+    for (index, value) in [3u32, 9, 0, 1, 1, 24, 0, picture.len() as u32]
+        .into_iter()
+        .enumerate()
+    {
+        block.extend_from_slice(&value.to_be_bytes());
+        if index == 1 {
+            block.extend_from_slice(b"image/png");
+        }
+    }
+    block.extend_from_slice(&picture);
+    let mut flac = b"fLaC\0\0\0\x22".to_vec();
+    flac.extend_from_slice(&[0; 34]);
+    flac.push(0x86);
+    flac.extend_from_slice(&(block.len() as u32).to_be_bytes()[1..]);
+    flac.extend_from_slice(&block);
+
+    for (data, format) in [(id3, "id3"), (flac, "flac-metadata")] {
+        let mut input = b"prefix".to_vec();
+        let offset = input.len() as u64;
+        input.extend_from_slice(&data);
+        input.extend_from_slice(b"audio bytes");
+        let (work, report) = analyze(&input, Limits::default());
+        assert_eq!(
+            finding(&report, format).span,
+            Some(Span {
+                offset,
+                length: data.len() as u64
+            })
+        );
+        let cover = finding(&report, "cover-art");
+        assert_eq!(cover.container_offset, Some(offset));
+        assert_eq!(
+            cover.span,
+            Some(Span {
+                offset: offset + (data.len() - picture.len()) as u64,
+                length: picture.len() as u64,
+            })
+        );
+        assert_eq!(artifact(&work, &report, cover.output.unwrap()), picture);
+        assert_eq!(report.artifacts.len(), 2);
+        assert!(
+            report
+                .findings
+                .iter()
+                .all(|f| f.format != "png" || f.source != 0)
+        );
+    }
+}
+
+#[test]
 fn decodes_unix_compress_in_a_bounded_layer() {
     let mut encoded = vec![0x1f, 0x9d, 0x89];
     let mut accumulator = 0u32;

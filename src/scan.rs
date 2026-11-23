@@ -7,7 +7,8 @@ use memchr::memmem::Finder;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    Budget, Codec, archive, codec::XZ_MAGIC, compound, hexdump, image, read_at, rpm, tar, wrp, zip,
+    Budget, Codec, archive, codec::XZ_MAGIC, compound, hexdump, image, media, read_at, rpm, tar,
+    wrp, zip,
 };
 
 pub(crate) const GZIP: &[u8; 3] = b"\x1f\x8b\x08";
@@ -27,6 +28,7 @@ pub(crate) enum Format {
     Hexdump,
     Compound,
     Rpm,
+    Media(media::Format),
     Image(image::Kind),
 }
 
@@ -46,7 +48,7 @@ pub(crate) struct Candidate {
     pub format: Format,
 }
 
-static FINDERS: LazyLock<[(Finder<'static>, Format); 21]> = LazyLock::new(|| {
+static FINDERS: LazyLock<[(Finder<'static>, Format); 23]> = LazyLock::new(|| {
     use Format::*;
     [
         (Finder::new(zip::END), ZipEnd),
@@ -59,6 +61,8 @@ static FINDERS: LazyLock<[(Finder<'static>, Format); 21]> = LazyLock::new(|| {
         (Finder::new(archive::XAR), Archive(archive::Kind::Xar)),
         (Finder::new(compound::MAGIC), Compound),
         (Finder::new(rpm::MAGIC), Rpm),
+        (Finder::new(media::ID3), Media(media::Format::Id3)),
+        (Finder::new(media::FLAC), Media(media::Format::Flac)),
         (Finder::new(archive::NEWC), Archive(archive::Kind::Cpio)),
         (Finder::new(archive::CPIO_CRC), Archive(archive::Kind::Cpio)),
         (Finder::new(wrp::MAGIC), Wrp),
@@ -240,10 +244,10 @@ fn search_segment(source: &[u8], start: usize, end: usize, base: u64, limit: usi
     let mut hits = Vec::new();
     for (finder, format) in FINDERS.iter() {
         let cpio = matches!(format, Format::Archive(archive::Kind::Cpio));
-        let width = if cpio {
-            archive::CPIO_HEADER_LEN
-        } else {
-            finder.needle().len()
+        let width = match format {
+            Format::Media(format) => format.lookahead(),
+            _ if cpio => archive::CPIO_HEADER_LEN,
+            _ => finder.needle().len(),
         };
         for found in finder.find_iter(block) {
             if found + width <= carry || found + width > block.len() {
@@ -253,6 +257,11 @@ fn search_segment(source: &[u8], start: usize, end: usize, base: u64, limit: usi
                 && !block[found + finder.needle().len()..found + width]
                     .iter()
                     .all(u8::is_ascii_hexdigit)
+            {
+                continue;
+            }
+            if let Format::Media(format) = format
+                && !format.plausible(&block[found..found + width])
             {
                 continue;
             }
