@@ -359,36 +359,82 @@ fn finds_images_in_zip_entry_comments() {
 fn stored_containers_recurse_from_the_outer_member_once() {
     let (inner_zip, _) = zip(&[(b"note.txt", PAYLOAD, 8)]);
     let inner_tar = tar(b"note.txt", PAYLOAD);
-    for (input, inner, format) in [
-        (tar(b"embedded.zip", &inner_zip), inner_zip, "zip-entry"),
+    let zip_payload_offset = 30 + b"note.txt".len();
+    let zip_payload_length = u32::from_le_bytes(inner_zip[18..22].try_into().unwrap()) as usize;
+    for (input, inner, outer_format, outer_name, outer_data, format, inner_data, inner_size) in [
+        (
+            tar(b"embedded.zip", &inner_zip),
+            inner_zip,
+            "tar-entry",
+            "embedded.zip",
+            512,
+            "zip-entry",
+            zip_payload_offset,
+            zip_payload_length,
+        ),
         (
             zip(&[(b"embedded.tar", &inner_tar, 0)]).0,
             inner_tar,
+            "zip-entry",
+            "embedded.tar",
+            30 + b"embedded.tar".len(),
             "tar-entry",
+            512,
+            PAYLOAD.len(),
         ),
     ] {
-        let (work, report) = analyze(&input, Limits::default());
-        assert_eq!(artifact(&work, &report, 1), inner);
-        assert_eq!(artifact(&work, &report, 2), PAYLOAD);
-        assert_eq!(report.artifacts[2].depth, 2);
-        let entries = report
-            .findings
-            .iter()
-            .filter(|f| f.format == format)
-            .collect::<Vec<_>>();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].source, 1);
-        assert_eq!(report.decoded_bytes, (inner.len() + PAYLOAD.len()) as u64);
-
-        let (_, report) = analyze(
-            &input,
-            Limits {
-                max_depth: 1,
-                ..Limits::default()
-            },
-        );
-        assert_eq!(report.artifacts.len(), 2);
-        assert!(report.findings.iter().all(|f| f.format != format));
+        let expected = [
+            (outer_format, outer_name, outer_data, inner.as_slice()),
+            (format, "note.txt", inner_data, PAYLOAD),
+        ];
+        for max_depth in 0..=2 {
+            let (work, report) = analyze(
+                &input,
+                Limits {
+                    max_depth,
+                    ..Limits::default()
+                },
+            );
+            assert_eq!(report.artifacts.len(), max_depth + 1);
+            let entries: Vec<_> = report
+                .findings
+                .iter()
+                .filter(|entry| matches!(entry.format, "tar-entry" | "zip-entry"))
+                .collect();
+            assert_eq!(entries.len(), max_depth);
+            for (source, (entry, &(format, name, offset, bytes))) in
+                entries.iter().zip(&expected).enumerate()
+            {
+                let length = if source == 0 { bytes.len() } else { inner_size };
+                assert_eq!(entry.format, format);
+                assert_eq!(entry.name.as_deref(), Some(name));
+                assert_eq!(entry.status, Status::Complete);
+                assert_eq!(entry.source, source);
+                assert_eq!(entry.container_offset, Some(0));
+                assert_eq!(
+                    entry.span,
+                    Some(Span {
+                        offset: offset as u64,
+                        length: length as u64
+                    })
+                );
+                assert_eq!(entry.output, Some(source + 1));
+                assert_eq!(report.artifacts[source + 1].depth, source + 1);
+                assert_eq!(artifact(&work, &report, source + 1), bytes);
+            }
+            assert_eq!(
+                report.decoded_bytes,
+                expected[..max_depth]
+                    .iter()
+                    .map(|entry| entry.3.len() as u64)
+                    .sum::<u64>()
+            );
+            assert!(report.findings.iter().any(|entry| {
+                entry.source == max_depth
+                    && entry.status == Status::Limited
+                    && entry.detail.as_deref() == Some("recursion depth budget")
+            }));
+        }
     }
 }
 
@@ -597,9 +643,21 @@ fn validates_exif_thumbnail_offsets_and_infers_supported_image_signatures() {
     compound.extend(exif);
     compound.extend(&primary[2..]);
     let (work, report) = analyze(&compound, Limits::default());
-    let finding = finding(&report, "exif-thumbnail");
-    assert_eq!(finding.status, Status::Complete);
-    assert_eq!(artifact(&work, &report, finding.output.unwrap()), thumbnail);
+    let extracted = finding(&report, "exif-thumbnail");
+    assert_eq!(extracted.status, Status::Complete);
+    assert_eq!(extracted.source, 0);
+    assert_eq!(extracted.container_offset, Some(0));
+    assert_eq!(
+        extracted.span,
+        Some(Span {
+            offset: 6 + 6 + 44,
+            length: thumbnail.len() as u64
+        })
+    );
+    assert_eq!(
+        artifact(&work, &report, extracted.output.unwrap()),
+        thumbnail
+    );
 
     let mut broken = compound.clone();
     broken[..2].copy_from_slice(b"??");
@@ -627,6 +685,16 @@ fn decodes_png_metadata_and_data_after_validated_scanlines() {
 
     let (work, report) = analyze_stego(&input);
     let meta = finding(&report, "png-metadata");
+    assert_eq!(meta.status, Status::Complete);
+    assert_eq!(meta.source, 0);
+    assert_eq!(meta.container_offset, Some(0));
+    assert_eq!(
+        meta.span,
+        Some(Span {
+            offset: 33 + 8 + 9,
+            length: compressed.len() as u64
+        })
+    );
     assert_eq!(artifact(&work, &report, meta.output.unwrap()), PAYLOAD);
     let tails = report
         .findings
