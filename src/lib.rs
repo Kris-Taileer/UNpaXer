@@ -1186,6 +1186,7 @@ impl Engine<'_> {
                     }
                     Codec::Bzip2 => "bzip2 end marker and CRCs verified",
                     Codec::Lzip => "lzip end marker, CRC32 and available member sizes verified",
+                    Codec::Snappy => "Snappy framing and chunk checksums verified to bounded EOF",
                     Codec::Zstd => "Zstd frame end and any declared content checksum verified",
                     Codec::Lz4 => "LZ4 frame end, header and any declared checksums verified",
                     _ => unreachable!("stream probes only use wrapped compression"),

@@ -12,6 +12,7 @@ use crate::{Budget, Problem, Span, invalid, le16, le32};
 const BLOCK: usize = 32 * 1024;
 pub(crate) const XZ_MAGIC: &[u8; 6] = b"\xfd7zXZ\0";
 pub(crate) const LZIP_MAGIC: &[u8; 4] = b"LZIP";
+pub(crate) const SNAPPY_MAGIC: &[u8; 10] = b"\xff\x06\0\0sNaPpY";
 
 #[derive(Clone, Copy)]
 pub(crate) enum Codec {
@@ -24,6 +25,7 @@ pub(crate) enum Codec {
     Zstd,
     Lz4,
     Lzip,
+    Snappy,
 }
 
 impl Codec {
@@ -38,6 +40,7 @@ impl Codec {
             Self::Zstd => "zstd",
             Self::Lz4 => "lz4",
             Self::Lzip => "lzip",
+            Self::Snappy => "snappy",
         }
     }
 }
@@ -109,6 +112,17 @@ pub(crate) fn decode(
         Codec::Zstd => zstd_frame(&mut data, &mut sink, budget),
         Codec::Lz4 => lz4(&mut data, &mut sink, budget),
         Codec::Lzip => lzip(&mut data, &mut sink, budget),
+        Codec::Snappy => copy(
+            &mut snap::read::FrameDecoder::new(&mut data),
+            &mut sink,
+            budget,
+        )
+        .map_err(|error| match error {
+            Problem::Io(error) if error.kind() == io::ErrorKind::Other => {
+                invalid(error.to_string())
+            }
+            error => error,
+        }),
     };
     let buffered = data.buffer().len();
     let fetched = available - limited.limit();
@@ -116,7 +130,7 @@ pub(crate) fn decode(
     if available < span.length
         && fetched == available
         && !matches!(result, Err(Problem::Limited(_)))
-        && (result.is_err() || matches!(codec, Codec::Stored | Codec::Lz4))
+        && (result.is_err() || matches!(codec, Codec::Stored | Codec::Lz4 | Codec::Snappy))
     {
         return Err(Problem::Limited("decoder input byte budget"));
     }

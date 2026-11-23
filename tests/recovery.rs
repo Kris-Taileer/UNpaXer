@@ -1392,6 +1392,33 @@ fn new_streams_reject_truncation_and_checksum_corruption() {
 }
 
 #[test]
+fn verifies_framed_snappy_and_rejects_missing_or_corrupt_chunk_data() {
+    let mut writer = snap::write::FrameEncoder::new(Vec::new());
+    writer.write_all(PAYLOAD).unwrap();
+    let frame = writer.into_inner().unwrap();
+    let mut input = b"carrier".to_vec();
+    let offset = input.len() as u64;
+    input.extend_from_slice(&frame);
+    let (work, report) = analyze(&input, Limits::default());
+    let hit = finding(&report, "snappy");
+    assert_eq!(hit.status, Status::Complete);
+    assert_eq!(
+        hit.span,
+        Some(Span {
+            offset,
+            length: frame.len() as u64
+        })
+    );
+    assert_eq!(artifact(&work, &report, hit.output.unwrap()), PAYLOAD);
+    let (_, report) = analyze(&frame[..frame.len() - 1], Limits::default());
+    assert_eq!(finding(&report, "snappy").status, Status::Rejected);
+    input[offset as usize + 14] ^= 1;
+    let (_, report) = analyze(&input, Limits::default());
+    assert_eq!(finding(&report, "snappy").status, Status::Rejected);
+    assert_eq!(report.artifacts.len(), 1);
+}
+
+#[test]
 fn lzip_carves_verified_members_without_consuming_the_carrier_tail() {
     use xz2::stream::{LzmaOptions, Stream};
 
