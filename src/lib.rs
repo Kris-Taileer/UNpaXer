@@ -355,6 +355,17 @@ impl Engine<'_> {
                 }
             }
         }
+        if prefix.starts_with(archive::COMPRESS) && !contains(covered, 0) {
+            if let Err(Problem::Limited(reason)) = self.budget.charge_candidate() {
+                self.note_limit(id, reason);
+                return Ok(());
+            }
+            if let Some(span) =
+                self.extract_native_archive(id, input, size, 0, archive::Kind::Compress)?
+            {
+                cover(covered, span);
+            }
+        }
         if !contains(covered, 0)
             && size >= 20
             && prefix[2] == 8
@@ -1054,6 +1065,7 @@ impl Engine<'_> {
             archive::Kind::Cpio => "CPIO member ranges and available checksums verified",
             archive::Kind::Cab => "Cabinet header and declared byte range checked",
             archive::Kind::Xar => "XAR table of contents and declared heap ranges checked",
+            archive::Kind::Compress => "Unix compress header checked; stream has no checksum",
             _ => "archive header checksums and byte range verified",
         });
         self.extract_from_native_reader(id, input, kind, span, finding)

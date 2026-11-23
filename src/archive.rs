@@ -13,6 +13,7 @@ pub(crate) use xar::MAGIC as XAR;
 
 pub(crate) const SEVEN: &[u8] = b"7z\xbc\xaf\x27\x1c";
 pub(crate) const RAR: &[u8] = b"Rar!\x1a\x07";
+pub(crate) const COMPRESS: &[u8] = b"\x1f\x9d";
 pub(crate) const MAX_INPUT: u64 = 64 * 1024 * 1024;
 const READ_BLOCK: usize = 64 * 1024;
 const ARCHIVE_FAILED: i64 = -25;
@@ -29,6 +30,7 @@ pub(crate) enum Kind {
     Cpio,
     Cab,
     Xar,
+    Compress,
 }
 
 impl Kind {
@@ -43,6 +45,7 @@ impl Kind {
             Self::Cpio => "cpio",
             Self::Cab => "cab",
             Self::Xar => "xar",
+            Self::Compress => "compress",
         }
     }
 
@@ -57,6 +60,7 @@ impl Kind {
             Self::Cpio => "cpio-entry",
             Self::Cab => "cab-entry",
             Self::Xar => "xar-entry",
+            Self::Compress => "compress-data",
         }
     }
 }
@@ -88,6 +92,16 @@ pub(crate) fn probe(
         Kind::Cpio => (Kind::Cpio, records::cpio(&mut source)?),
         Kind::Cab => (Kind::Cab, records::cab(&mut source)?),
         Kind::Xar => (Kind::Xar, xar::probe(&mut source)?),
+        Kind::Compress => {
+            let header = source.read::<3>(0)?;
+            if !header.starts_with(COMPRESS)
+                || !(9..=16).contains(&(header[2] & 31))
+                || header[2] & 0x60 != 0
+            {
+                return Err(invalid("invalid Unix compress header"));
+            }
+            (Kind::Compress, source.length)
+        }
         Kind::Tar | Kind::Deb => return Err(invalid("unexpected native archive probe kind")),
     };
     Ok((
@@ -301,6 +315,8 @@ unsafe extern "C" {
     fn archive_read_support_format_cpio(handle: *mut Handle) -> c_int;
     fn archive_read_support_format_cab(handle: *mut Handle) -> c_int;
     fn archive_read_support_format_xar(handle: *mut Handle) -> c_int;
+    fn archive_read_support_filter_compress(handle: *mut Handle) -> c_int;
+    fn archive_read_support_format_raw(handle: *mut Handle) -> c_int;
     fn archive_read_set_seek_callback(handle: *mut Handle, seek: SeekCallback) -> c_int;
     fn archive_read_open2(
         handle: *mut Handle,
@@ -470,6 +486,14 @@ impl<'source, 'file> Reader<'source, 'file> {
                 Kind::Cpio => archive_read_support_format_cpio(handle),
                 Kind::Cab => archive_read_support_format_cab(handle),
                 Kind::Xar => archive_read_support_format_xar(handle),
+                Kind::Compress => {
+                    let filter = archive_read_support_filter_compress(handle);
+                    if filter == 0 {
+                        archive_read_support_format_raw(handle)
+                    } else {
+                        filter
+                    }
+                }
             }
         };
         if selection != 0 {

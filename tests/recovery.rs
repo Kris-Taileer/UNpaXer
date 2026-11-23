@@ -1392,6 +1392,34 @@ fn new_streams_reject_truncation_and_checksum_corruption() {
 }
 
 #[test]
+fn decodes_unix_compress_in_a_bounded_layer() {
+    let mut encoded = vec![0x1f, 0x9d, 0x89];
+    let mut accumulator = 0u32;
+    let mut bits = 0;
+    for &literal in PAYLOAD {
+        accumulator |= u32::from(literal) << bits;
+        bits += 9;
+        while bits >= 8 {
+            encoded.push(accumulator as u8);
+            accumulator >>= 8;
+            bits -= 8;
+        }
+    }
+    if bits != 0 {
+        encoded.push(accumulator as u8);
+    }
+    let (work, report) = analyze(&gzip(&encoded), Limits::default());
+    let hit = finding(&report, "compress");
+    assert_eq!(hit.status, Status::Complete);
+    assert_eq!(Some(hit.source), finding(&report, "gzip").output);
+    let output = finding(&report, "compress-data").output.unwrap();
+    assert_eq!(artifact(&work, &report, output), PAYLOAD);
+    encoded[2] = 0xff;
+    let (_, report) = analyze(&encoded, Limits::default());
+    assert_eq!(finding(&report, "compress").status, Status::Rejected);
+}
+
+#[test]
 fn verifies_framed_snappy_and_rejects_missing_or_corrupt_chunk_data() {
     let mut writer = snap::write::FrameEncoder::new(Vec::new());
     writer.write_all(PAYLOAD).unwrap();
