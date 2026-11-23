@@ -103,6 +103,72 @@ fn recovers_local_zip_entries_individually_without_a_directory() {
 }
 
 #[test]
+fn local_zip_keeps_aliases_when_output_slots_run_out() {
+    for use_descriptor in [false, true] {
+        let mut input = b"carrier prefix".to_vec();
+        let start = input.len() as u64;
+        for (name, payload, method, descriptor) in [
+            (b"first".as_slice(), PAYLOAD, 0, false),
+            (
+                b"unique".as_slice(),
+                b"not saved".as_slice(),
+                8,
+                use_descriptor,
+            ),
+            (b"alias".as_slice(), PAYLOAD, 8, false),
+        ] {
+            let (mut entry, central) = zip(&[(name, payload, method)]);
+            let checksum_and_sizes = entry[14..26].to_vec();
+            entry.truncate(central);
+            if descriptor {
+                entry[6] |= 8;
+                entry[14..26].fill(0);
+                entry.extend_from_slice(&checksum_and_sizes);
+            }
+            input.extend_from_slice(&entry);
+        }
+        let (work, report) = analyze(
+            &input,
+            Limits {
+                max_outputs: 1,
+                ..Limits::default()
+            },
+        );
+        let containers: Vec<_> = report
+            .findings
+            .iter()
+            .filter(|f| f.format == "zip")
+            .collect();
+        assert_eq!(containers.len(), 1, "uses descriptor: {use_descriptor}");
+        assert_eq!(
+            containers[0].span,
+            Some(Span {
+                offset: start,
+                length: input.len() as u64 - start,
+            })
+        );
+        let members: Vec<_> = report
+            .findings
+            .iter()
+            .filter(|f| f.format == "zip-entry")
+            .collect();
+        assert_eq!(members.len(), 3);
+        assert!(members.iter().all(|f| f.container_offset == Some(start)));
+        assert_eq!(members[0].output, Some(1));
+        assert_eq!(members[1].status, Status::Limited);
+        assert_eq!(
+            members[1].detail.as_deref(),
+            Some("output file count budget")
+        );
+        assert_eq!(members[1].output, None);
+        assert_eq!(members[2].status, Status::Complete);
+        assert_eq!(members[2].output, Some(1));
+        assert_eq!(report.artifacts.len(), 2);
+        assert_eq!(artifact(&work, &report, 1), PAYLOAD);
+    }
+}
+
+#[test]
 fn recovers_embedded_zip_descriptors_and_ignores_markers_in_stored_data() {
     let stored = b"a PK\x07\x08 marker in the embedded file";
     let mut input = b"carrier prefix".to_vec();

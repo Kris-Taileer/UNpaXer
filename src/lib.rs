@@ -64,6 +64,8 @@ pub struct Options {
     pub native_only: bool,
 }
 
+const OUTPUT_FILE_COUNT_LIMIT: &str = "output file count budget";
+
 struct Budget {
     started: Instant,
     duration: Duration,
@@ -968,12 +970,12 @@ impl Engine<'_> {
                 finding.span = Some(data);
                 self.decode_zip_entry(id, input, data, &entry, codec, &mut finding)
             });
+            let stop = matches!(&outcome, Err(Problem::Limited(reason)) if *reason != OUTPUT_FILE_COUNT_LIMIT)
+                || (descriptor.is_some() && next == finding.offset);
             if let Err(error) = outcome {
                 finding.failed(error)?;
             }
             covered.retain_output(&finding);
-            let stop = finding.status == Status::Limited
-                || (descriptor.is_some() && finding.status != Status::Complete);
             self.report.findings.push(finding);
             if descriptor.is_none() {
                 next = data.offset + data.length;
@@ -1079,7 +1081,8 @@ impl Engine<'_> {
                 Ok(())
             };
             if let Err(error) = result {
-                let stop = matches!(error, Problem::Limited(reason) if reason != "output file count budget");
+                let stop =
+                    matches!(error, Problem::Limited(reason) if reason != OUTPUT_FILE_COUNT_LIMIT);
                 finding.failed(error)?;
                 complete = false;
                 if stop {
@@ -1596,7 +1599,7 @@ impl Engine<'_> {
 
     fn check_output_count(&self) -> Result<(), Problem> {
         if self.report.artifacts.len() > self.report.limits.max_outputs {
-            return Err(Problem::Limited("output file count budget"));
+            return Err(Problem::Limited(OUTPUT_FILE_COUNT_LIMIT));
         }
         Ok(())
     }
