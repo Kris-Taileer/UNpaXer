@@ -394,6 +394,17 @@ impl Engine<'_> {
                 cover(covered, span);
             }
         }
+        if !contains(covered, 0) && size >= 18 && prefix[0] == 8 && prefix[1] & 0xe0 == 0 {
+            if let Err(Problem::Limited(reason)) = self.budget.charge_candidate() {
+                self.note_limit(id, reason);
+                return Ok(());
+            }
+            if let Some(span) =
+                self.extract_stream(id, input, size, 0, Codec::GzipMissingSignature)?
+            {
+                cover(covered, span);
+            }
+        }
         for (offset, before) in candidates.gzip_recovery {
             if contains(covered, offset) {
                 continue;
@@ -1270,6 +1281,10 @@ impl Engine<'_> {
                             finding.repair = Some(repair(offset, before, "1f8b"));
                         }
                         "gzip end marker, CRC32 and ISIZE verified"
+                    }
+                    Codec::GzipMissingSignature => {
+                        finding.repair = Some(repair(offset, [], "1f8b"));
+                        "missing gzip signature inferred and confirmed by end marker, CRC32 and ISIZE"
                     }
                     Codec::Zlib => "zlib end marker and Adler-32 verified",
                     Codec::Xz { damaged_signature } => {

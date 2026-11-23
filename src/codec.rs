@@ -21,6 +21,7 @@ pub(crate) enum Codec {
     Stored,
     Deflate,
     Gzip { damaged_signature: Option<[u8; 2]> },
+    GzipMissingSignature,
     Zlib,
     Xz { damaged_signature: Option<[u8; 6]> },
     Bzip2,
@@ -36,7 +37,7 @@ impl Codec {
         match self {
             Self::Stored => "stored",
             Self::Deflate => "deflate",
-            Self::Gzip { .. } => "gzip",
+            Self::Gzip { .. } | Self::GzipMissingSignature => "gzip",
             Self::Zlib => "zlib",
             Self::Xz { .. } => "xz",
             Self::Bzip2 => "bzip2",
@@ -97,6 +98,12 @@ pub(crate) fn decode(
         Codec::Gzip { damaged_signature } => {
             gzip(&mut data, &mut sink, budget, damaged_signature.is_some())
         }
+        Codec::GzipMissingSignature => gzip(
+            &mut Cursor::new([0x1f, 0x8b]).chain(&mut data),
+            &mut sink,
+            budget,
+            false,
+        ),
         Codec::Xz {
             damaged_signature: None,
         } => xz(&mut data, &mut sink, budget),

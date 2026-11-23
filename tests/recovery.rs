@@ -1610,6 +1610,32 @@ fn new_streams_reject_truncation_and_checksum_corruption() {
 }
 
 #[test]
+fn restores_missing_gzip_magic_without_claiming_bytes_outside_the_input() {
+    let mut encoder = GzBuilder::new()
+        .filename("payload.txt")
+        .mtime(12345)
+        .write(Vec::new(), Compression::default());
+    encoder.write_all(PAYLOAD).unwrap();
+    let full = encoder.finish().unwrap();
+    let mut input = full[2..].to_vec();
+    let length = input.len() as u64;
+    input.extend_from_slice(b"unrelated suffix");
+    let (work, report) = analyze(&input, Limits::default());
+    let gzip = finding(&report, "gzip");
+    assert_eq!(gzip.status, Status::Complete);
+    assert_eq!(gzip.span, Some(Span { offset: 0, length }));
+    let repair = gzip.repair.as_ref().unwrap();
+    assert_eq!(repair.offset, 0);
+    assert_eq!(repair.before_hex, "");
+    assert_eq!(repair.after_hex, "1f8b");
+    assert_eq!(artifact(&work, &report, gzip.output.unwrap()), PAYLOAD);
+    input[length as usize - 8] ^= 1;
+    let (_, report) = analyze(&input, Limits::default());
+    assert_eq!(finding(&report, "gzip").status, Status::Rejected);
+    assert_eq!(report.artifacts.len(), 1);
+}
+
+#[test]
 fn legacy_lz4_stops_at_skippable_frames_and_preserves_their_payload_search() {
     let block = lz4_flex::block::compress(PAYLOAD);
     let mut stream = b"\x02\x21\x4c\x18".to_vec();
