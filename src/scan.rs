@@ -45,7 +45,7 @@ pub(crate) struct Candidate {
     pub format: Format,
 }
 
-static FINDERS: LazyLock<[(Finder<'static>, Format); 18]> = LazyLock::new(|| {
+static FINDERS: LazyLock<[(Finder<'static>, Format); 19]> = LazyLock::new(|| {
     use Format::*;
     [
         (Finder::new(zip::END), ZipEnd),
@@ -55,6 +55,7 @@ static FINDERS: LazyLock<[(Finder<'static>, Format); 18]> = LazyLock::new(|| {
         (Finder::new(archive::RAR), Archive(archive::Kind::Rar4)),
         (Finder::new(archive::AR), Archive(archive::Kind::Ar)),
         (Finder::new(archive::CAB), Archive(archive::Kind::Cab)),
+        (Finder::new(archive::XAR), Archive(archive::Kind::Xar)),
         (Finder::new(compound::MAGIC), Compound),
         (Finder::new(rpm::MAGIC), Rpm),
         (Finder::new(archive::NEWC), Archive(archive::Kind::Cpio)),

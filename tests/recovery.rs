@@ -440,6 +440,49 @@ fn validates_an_embedded_cabinet_and_its_declared_extent() {
 }
 
 #[test]
+#[ignore = "requires bsdtar with XAR writing support"]
+fn xar_uses_its_toc_to_bound_an_embedded_package() {
+    let build = tempfile::tempdir().unwrap();
+    fs::write(build.path().join("config.txt"), PAYLOAD).unwrap();
+    fs::write(build.path().join("empty"), []).unwrap();
+    let output = Command::new("bsdtar")
+        .current_dir(build.path())
+        .args([
+            "-cf",
+            "fixture.xar",
+            "--format",
+            "xar",
+            "--options",
+            "xar:toc-checksum=none",
+            "config.txt",
+            "empty",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let archive_bytes = fs::read(build.path().join("fixture.xar")).unwrap();
+    let mut input = b"prefix".to_vec();
+    let offset = input.len() as u64;
+    input.extend_from_slice(&archive_bytes);
+    input.extend_from_slice(b"suffix");
+    let (work, report) = analyze(&input, Limits::default());
+    let archive = finding(&report, "xar");
+    assert_eq!(archive.status, Status::Complete);
+    assert_eq!(
+        archive.span,
+        Some(Span {
+            offset,
+            length: archive_bytes.len() as u64
+        })
+    );
+    let file = finding(&report, "xar-entry");
+    assert_eq!(file.name.as_deref(), Some("config.txt"));
+    assert_eq!(artifact(&work, &report, file.output.unwrap()), PAYLOAD);
+    let (_, report) = analyze(&archive_bytes[..archive_bytes.len() - 1], Limits::default());
+    assert_eq!(finding(&report, "xar").status, Status::Rejected);
+}
+
+#[test]
 #[ignore = "requires RPM 6 rpmbuild to generate genuine v4 and v6 fixtures"]
 fn rpm_v4_yields_cpio_entries_and_v6_reports_stripped_headers() {
     let build = tempfile::tempdir().unwrap();

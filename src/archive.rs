@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 use crate::{Budget, Problem, Span, invalid, le16, le32, read_at};
 
 mod records;
+mod xar;
 pub(crate) use records::{AR, CAB, CPIO_CRC, CPIO_HEADER_LEN, NEWC};
+pub(crate) use xar::MAGIC as XAR;
 
 pub(crate) const SEVEN: &[u8] = b"7z\xbc\xaf\x27\x1c";
 pub(crate) const RAR: &[u8] = b"Rar!\x1a\x07";
@@ -26,6 +28,7 @@ pub(crate) enum Kind {
     Deb,
     Cpio,
     Cab,
+    Xar,
 }
 
 impl Kind {
@@ -39,6 +42,7 @@ impl Kind {
             Self::Deb => "deb",
             Self::Cpio => "cpio",
             Self::Cab => "cab",
+            Self::Xar => "xar",
         }
     }
 
@@ -52,6 +56,7 @@ impl Kind {
             Self::Deb => "deb-entry",
             Self::Cpio => "cpio-entry",
             Self::Cab => "cab-entry",
+            Self::Xar => "xar-entry",
         }
     }
 }
@@ -82,6 +87,7 @@ pub(crate) fn probe(
         Kind::Ar => records::ar(&mut source)?,
         Kind::Cpio => (Kind::Cpio, records::cpio(&mut source)?),
         Kind::Cab => (Kind::Cab, records::cab(&mut source)?),
+        Kind::Xar => (Kind::Xar, xar::probe(&mut source)?),
         Kind::Tar | Kind::Deb => return Err(invalid("unexpected native archive probe kind")),
     };
     Ok((
@@ -294,6 +300,7 @@ unsafe extern "C" {
     fn archive_read_support_format_ar(handle: *mut Handle) -> c_int;
     fn archive_read_support_format_cpio(handle: *mut Handle) -> c_int;
     fn archive_read_support_format_cab(handle: *mut Handle) -> c_int;
+    fn archive_read_support_format_xar(handle: *mut Handle) -> c_int;
     fn archive_read_set_seek_callback(handle: *mut Handle, seek: SeekCallback) -> c_int;
     fn archive_read_open2(
         handle: *mut Handle,
@@ -462,6 +469,7 @@ impl<'source, 'file> Reader<'source, 'file> {
                 Kind::Ar | Kind::Deb => archive_read_support_format_ar(handle),
                 Kind::Cpio => archive_read_support_format_cpio(handle),
                 Kind::Cab => archive_read_support_format_cab(handle),
+                Kind::Xar => archive_read_support_format_xar(handle),
             }
         };
         if selection != 0 {
