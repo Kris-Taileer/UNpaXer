@@ -28,3 +28,5 @@ Use `--stego` to look for hidden payloads in PNG and BMP pixels and JPEG coeffic
 cargo test --locked
 python3 bench/corpus.py
 ```
+
+Run `python3 bench/holdout.py` to download and check pinned upstream image fixtures.

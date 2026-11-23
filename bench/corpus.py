@@ -211,7 +211,11 @@ def run_case(binary, source, target):
     report = json.loads((target / "report.json").read_bytes())
     artifacts = set()
     for artifact in report["artifacts"][1:]:
-        actual = sha((target / artifact["path"]).read_bytes())
+        digest = hashlib.sha256()
+        with (target / artifact["path"]).open("rb") as extracted:
+            for block in iter(lambda: extracted.read(64 * 1024), b""):
+                digest.update(block)
+        actual = digest.hexdigest()
         if actual != artifact["sha256"]:
             raise RuntimeError(f"reported artifact hash does not match disk output: {source.name}")
         artifacts.add(actual)
