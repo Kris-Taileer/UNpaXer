@@ -1392,6 +1392,50 @@ fn new_streams_reject_truncation_and_checksum_corruption() {
 }
 
 #[test]
+fn repairs_embedded_gzip_only_after_checking_its_trailer() {
+    let mut stream = gzip(PAYLOAD);
+    stream[..2].copy_from_slice(b"??");
+    let offset = 1024 * 1024 - 5;
+    let mut input = vec![0xa5; offset];
+    input.extend_from_slice(&stream);
+    let (work, report) = analyze(&input, Limits::default());
+    let recovered = finding(&report, "gzip");
+    assert_eq!(recovered.status, Status::Complete);
+    assert_eq!(
+        recovered.span,
+        Some(Span {
+            offset: offset as u64,
+            length: stream.len() as u64
+        })
+    );
+    assert_eq!(recovered.repair.as_ref().unwrap().before_hex, "3f3f");
+    assert_eq!(artifact(&work, &report, recovered.output.unwrap()), PAYLOAD);
+
+    let crc = input.len() - 8;
+    input[crc] ^= 1;
+    let (_, report) = analyze(&input, Limits::default());
+    assert_eq!(finding(&report, "gzip").status, Status::Rejected);
+    assert_eq!(report.artifacts.len(), 1);
+}
+
+#[test]
+fn embedded_gzip_guesses_leave_budget_for_strong_signatures() {
+    let mut input = b"prefix".to_vec();
+    input.extend_from_slice(&b"??\x08\0\0\0\0\0\x02\xff\x01".repeat(70));
+    input.extend_from_slice(&gzip(PAYLOAD));
+    let (work, report) = analyze(
+        &input,
+        Limits {
+            max_candidates: 1,
+            ..Limits::default()
+        },
+    );
+    assert_eq!(artifact(&work, &report, 1), PAYLOAD);
+    assert_eq!(finding(&report, "gzip").status, Status::Complete);
+    assert!(finding(&report, "gzip").repair.is_none());
+}
+
+#[test]
 fn repairs_embedded_xz_magic_across_a_scan_block() {
     let mut stream = xz(PAYLOAD);
     stream[..6].copy_from_slice(b"erased");

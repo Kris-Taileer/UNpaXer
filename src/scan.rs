@@ -14,6 +14,7 @@ pub(crate) const GZIP: &[u8; 3] = b"\x1f\x8b\x08";
 const SEGMENT: usize = 1024 * 1024;
 const MAX_THREADS: usize = 8;
 const OVERLAP: usize = scan_overlap();
+const GZIP_RECOVERY_LIMIT: usize = 64;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Format {
@@ -92,6 +93,7 @@ static XZ_CHECK_FINDERS: LazyLock<[Finder<'static>; 3]> = LazyLock::new(|| {
         Finder::new(b"\x00\x0a\xe1\xfb\x0c\xa1"),
     ]
 });
+static GZIP_RECOVERY: LazyLock<Finder<'static>> = LazyLock::new(|| Finder::new(b"\x08\0\0\0\0\0"));
 
 const fn scan_overlap() -> usize {
     let mut width = archive::CPIO_HEADER_LEN;
@@ -110,6 +112,8 @@ const fn scan_overlap() -> usize {
 #[derive(Default)]
 pub(crate) struct Candidates {
     pub hits: Vec<Candidate>,
+    pub gzip_recovery: Vec<(u64, [u8; 2])>,
+    pub gzip_recovery_limited: bool,
     pub elf_upx_marker: Option<u64>,
     pub limited: Option<&'static str>,
     pub sha256: Option<String>,
@@ -191,7 +195,12 @@ fn find_with_workers(
             })
         };
         offset += count as u64;
-        for (mut found, truncated) in hits {
+        for (mut found, truncated, recovered_gzip) in hits {
+            let remaining = GZIP_RECOVERY_LIMIT - result.gzip_recovery.len();
+            result.gzip_recovery_limited |= recovered_gzip.len() > remaining;
+            result
+                .gzip_recovery
+                .extend(recovered_gzip.into_iter().take(remaining));
             let remaining = observations - result.hits.len();
             let exhausted = truncated || found.len() > remaining;
             found.truncate(remaining);
@@ -216,13 +225,9 @@ fn find_with_workers(
     Ok(result)
 }
 
-fn search_segment(
-    source: &[u8],
-    start: usize,
-    end: usize,
-    base: u64,
-    limit: usize,
-) -> (Vec<Candidate>, bool) {
+type SegmentHits = (Vec<Candidate>, bool, Vec<(u64, [u8; 2])>);
+
+fn search_segment(source: &[u8], start: usize, end: usize, base: u64, limit: usize) -> SegmentHits {
     let origin = start.saturating_sub(OVERLAP);
     let carry = start - origin;
     let block = &source[origin..end];
@@ -254,7 +259,7 @@ fn search_segment(
                 offset = start;
             }
             if hits.len() == limit {
-                return (hits, true);
+                return (hits, true, Vec::new());
             }
             hits.push(Candidate {
                 offset,
@@ -271,7 +276,7 @@ fn search_segment(
                 continue;
             }
             if hits.len() == limit {
-                return (hits, true);
+                return (hits, true, Vec::new());
             }
             hits.push(Candidate {
                 offset: base + start as u64,
@@ -290,7 +295,7 @@ fn search_segment(
             let start = found - signature.before;
             if signature.plausible(&block[start..end]) {
                 if hits.len() == limit {
-                    return (hits, true);
+                    return (hits, true, Vec::new());
                 }
                 hits.push(Candidate {
                     offset: base + start as u64,
@@ -299,7 +304,25 @@ fn search_segment(
             }
         }
     }
-    (hits, false)
+    let gzip = GZIP_RECOVERY
+        .find_iter(block)
+        .filter_map(|found| {
+            let start = found.checked_sub(2)?;
+            let offset = base + start as u64;
+            let end = found + 9;
+            if end <= carry || end > block.len() || offset == 0 || block[start..].starts_with(GZIP)
+            {
+                return None;
+            }
+            let xfl = block[found + 6];
+            let os = block[found + 7];
+            let deflate_type = block[found + 8] & 6;
+            (matches!(xfl, 0 | 2 | 4) && (os <= 13 || os == 255) && deflate_type != 6)
+                .then(|| (offset, block[start..found].try_into().unwrap()))
+        })
+        .take(GZIP_RECOVERY_LIMIT + 1)
+        .collect();
+    (hits, false, gzip)
 }
 
 pub(crate) fn prefix(input: &mut File, size: u64) -> io::Result<[u8; 4]> {

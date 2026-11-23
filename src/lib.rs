@@ -365,7 +365,7 @@ impl Engine<'_> {
                 self.note_limit(id, reason);
                 return Ok(());
             }
-            self.extract_stream(
+            if let Some(span) = self.extract_stream(
                 id,
                 input,
                 size,
@@ -373,7 +373,36 @@ impl Engine<'_> {
                 Codec::Gzip {
                     damaged_signature: Some([prefix[0], prefix[1]]),
                 },
-            )?;
+            )? {
+                cover(covered, span);
+            }
+        }
+        for (offset, before) in candidates.gzip_recovery {
+            if contains(covered, offset) {
+                continue;
+            }
+            let budget = self
+                .budget
+                .check_time()
+                .and_then(|()| self.budget.charge_candidate());
+            if let Err(Problem::Limited(reason)) = budget {
+                self.note_limit(id, reason);
+                return Ok(());
+            }
+            if let Some(span) = self.extract_stream(
+                id,
+                input,
+                size,
+                offset,
+                Codec::Gzip {
+                    damaged_signature: Some(before),
+                },
+            )? {
+                cover(covered, span);
+            }
+        }
+        if candidates.gzip_recovery_limited {
+            self.note_limit(id, "embedded gzip recovery candidate count budget");
         }
         Ok(())
     }
