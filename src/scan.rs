@@ -85,6 +85,13 @@ static IMAGE_FINDERS: LazyLock<Vec<Finder<'static>>> = LazyLock::new(|| {
         .map(|signature| Finder::new(signature.bytes))
         .collect()
 });
+static XZ_CHECK_FINDERS: LazyLock<[Finder<'static>; 3]> = LazyLock::new(|| {
+    [
+        Finder::new(b"\x00\x01\x69\x22\xde\x36"),
+        Finder::new(b"\x00\x04\xe6\xd6\xb4\x46"),
+        Finder::new(b"\x00\x0a\xe1\xfb\x0c\xa1"),
+    ]
+});
 
 const fn scan_overlap() -> usize {
     let mut width = archive::CPIO_HEADER_LEN;
@@ -252,6 +259,25 @@ fn search_segment(
             hits.push(Candidate {
                 offset,
                 format: *format,
+            });
+        }
+    }
+    for finder in XZ_CHECK_FINDERS.iter() {
+        for found in finder.find_iter(block) {
+            let Some(start) = found.checked_sub(XZ_MAGIC.len()) else {
+                continue;
+            };
+            if found + finder.needle().len() <= carry || &block[start..found] == XZ_MAGIC {
+                continue;
+            }
+            if hits.len() == limit {
+                return (hits, true);
+            }
+            hits.push(Candidate {
+                offset: base + start as u64,
+                format: Format::Stream(Codec::Xz {
+                    damaged_signature: Some(block[start..found].try_into().unwrap()),
+                }),
             });
         }
     }

@@ -274,19 +274,6 @@ fn xz(source: &mut impl BufRead, sink: &mut Sink, budget: &mut Budget) -> Result
     })
 }
 
-pub(crate) fn damaged_xz(input: &mut File, size: u64) -> io::Result<Option<[u8; 6]>> {
-    let mut header = [0; 12];
-    if size < 32 {
-        return Ok(None);
-    }
-    crate::read_at(input, 0, &mut header)?;
-    let plausible = &header[..6] != XZ_MAGIC
-        && header[6] == 0
-        && matches!(header[7], 1 | 4 | 10)
-        && crc32fast::hash(&header[6..8]) == le32(&header, 8);
-    Ok(plausible.then(|| header[..6].try_into().unwrap()))
-}
-
 fn bzip(source: &mut impl BufRead, sink: &mut Sink, budget: &mut Budget) -> Result<(), Problem> {
     let mut decoder = bzip2::Decompress::new(false);
     drive(source, sink, budget, |input, output| {

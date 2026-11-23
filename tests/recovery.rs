@@ -1392,6 +1392,35 @@ fn new_streams_reject_truncation_and_checksum_corruption() {
 }
 
 #[test]
+fn repairs_embedded_xz_magic_across_a_scan_block() {
+    let mut stream = xz(PAYLOAD);
+    stream[..6].copy_from_slice(b"erased");
+    let offset = 1024 * 1024 - 8;
+    let mut input = vec![0x91; offset];
+    input.extend_from_slice(&stream);
+    input.extend_from_slice(b"carrier suffix");
+    let (work, report) = analyze(&input, Limits::default());
+    let xz = finding(&report, "xz");
+    assert_eq!(xz.status, Status::Complete);
+    assert_eq!(
+        xz.span,
+        Some(Span {
+            offset: offset as u64,
+            length: stream.len() as u64
+        })
+    );
+    let repair = xz.repair.as_ref().unwrap();
+    assert_eq!(repair.offset, offset as u64);
+    assert_eq!(repair.before_hex, "657261736564");
+    assert_eq!(artifact(&work, &report, xz.output.unwrap()), PAYLOAD);
+
+    input[offset + stream.len() - 1] ^= 1;
+    let (_, report) = analyze(&input, Limits::default());
+    assert_eq!(finding(&report, "xz").status, Status::Rejected);
+    assert_eq!(report.artifacts.len(), 1);
+}
+
+#[test]
 fn repairs_xz_magic_only_with_a_valid_stream() {
     let mut frame = xz(PAYLOAD);
     frame[..6].copy_from_slice(b"broken");

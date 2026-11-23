@@ -325,26 +325,6 @@ impl Engine<'_> {
         let covered = &mut covered.data;
         if !is_executable
             && !contains(covered, 0)
-            && let Some(before) = codec::damaged_xz(input, size)?
-        {
-            if let Err(Problem::Limited(reason)) = self.budget.charge_candidate() {
-                self.note_limit(id, reason);
-                return Ok(());
-            }
-            if let Some(span) = self.extract_stream(
-                id,
-                input,
-                size,
-                0,
-                Codec::Xz {
-                    damaged_signature: Some(before),
-                },
-            )? {
-                cover(covered, span);
-            }
-        }
-        if !is_executable
-            && !contains(covered, 0)
             && &prefix != wrp::MAGIC
             && wrp::damaged_prefix(input, size)?
         {
