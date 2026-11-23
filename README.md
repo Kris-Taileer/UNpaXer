@@ -15,9 +15,13 @@ Use a new output directory. Extracted files are numbered. The accompanying `repo
 
 ## What it handles
 
-- ZIP and ZIP64, including recovery from missing central directories, plus TAR, 7z, and RAR4/RAR5. The 7z and RAR input limit is 64 MiB.
-- gzip, zlib, XZ, bzip2, Zstd, LZ4, WRP1, and hex dumps.
+- ZIP and ZIP64, including missing-directory recovery and repair of erased local fields. ZIP profiles identify APK, DOCX, XLSX, PPTX, and EPUB.
+- TAR with PAX and GNU sparse entries, AR/DEB, newc/CRC CPIO, single-volume CAB, XAR, RPM with standard CPIO payloads, and 7z/RAR4/RAR5 up to 64 MiB.
+- gzip, zlib, XZ, bzip2, Zstd, LZ4 (including legacy), lzip, framed Snappy, Unix compress, WRP1, and hex dumps. Some damaged gzip and XZ signatures can be recovered in embedded streams.
 - Embedded JPEG, PNG, GIF, WebP, BMP, TIFF, ICO, AVIF, and HEIF. Also extracts EXIF thumbnails and PNG metadata, and recovers some damaged PNG and JPEG signatures.
+- ID3 and FLAC cover art, and PCM/IEEE float samples in RIFF and RF64 WAVE.
+- OLE/CFB streams, including embedded MSI cabinets. Installer file tables and external MSI media require separate handling.
+- ISO 9660, raw MBR/GPT partition maps with GPT backup recovery, and FAT12/16/32 files.
 - UPX-packed executables, including native recovery for supported PE files. Optional sandboxed UPX on Linux uses `upx`, `bwrap`, and `prlimit`.
 
 Use `--stego` to look for hidden payloads in PNG and BMP pixels and JPEG coefficients. Use `--native-only` for in-process decoding, `--json` to print the report, and `--help` for limits and options.
