@@ -30,6 +30,7 @@ pub(crate) enum Format {
     Rpm,
     Media(media::Format),
     Wave,
+    Skippable,
     Image(image::Kind),
 }
 
@@ -49,7 +50,7 @@ pub(crate) struct Candidate {
     pub format: Format,
 }
 
-static FINDERS: LazyLock<[(Finder<'static>, Format); 25]> = LazyLock::new(|| {
+static FINDERS: LazyLock<[(Finder<'static>, Format); 27]> = LazyLock::new(|| {
     use Format::*;
     [
         (Finder::new(zip::END), ZipEnd),
@@ -92,6 +93,11 @@ static FINDERS: LazyLock<[(Finder<'static>, Format); 25]> = LazyLock::new(|| {
         ),
         (Finder::new(b"\x28\xb5\x2f\xfd"), Stream(Codec::Zstd)),
         (Finder::new(b"\x04\x22\x4d\x18"), Stream(Codec::Lz4)),
+        (
+            Finder::new(crate::codec::LZ4_LEGACY_MAGIC),
+            Stream(Codec::Lz4Legacy),
+        ),
+        (Finder::new(b"\x2a\x4d\x18"), Skippable),
         (Finder::new(hexdump::FIRST_ROW), Hexdump),
     ]
 });
@@ -279,6 +285,12 @@ fn search_segment(source: &[u8], start: usize, end: usize, base: u64, limit: usi
                         continue;
                     }
                     8
+                }
+                Format::Skippable => {
+                    if found == 0 || block[found - 1] & 0xf0 != 0x50 {
+                        continue;
+                    }
+                    1
                 }
                 _ => 0,
             };

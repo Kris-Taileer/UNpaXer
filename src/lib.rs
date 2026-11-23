@@ -811,6 +811,10 @@ impl Engine<'_> {
                     self.extract_wave(id, input, size, offset, covered)?;
                     None
                 }
+                Format::Skippable => {
+                    self.note_skippable(id, input, size, offset)?;
+                    None
+                }
                 Format::Image(kind) => {
                     self.extract_image(id, input, size, offset, kind, covered)?
                 }
@@ -1200,6 +1204,42 @@ impl Engine<'_> {
         }
     }
 
+    fn note_skippable(
+        &mut self,
+        id: usize,
+        input: &mut File,
+        size: u64,
+        offset: u64,
+    ) -> io::Result<()> {
+        let mut finding = Finding::new(id, "skippable-frame", offset);
+        let checked = (|| {
+            if size - offset < 8 {
+                return Err(invalid("truncated skippable frame"));
+            }
+            let mut header = [0; 8];
+            self.budget.decoder_left = self
+                .budget
+                .decoder_left
+                .checked_sub(8)
+                .ok_or(Problem::Limited("decoder input byte budget"))?;
+            read_at(input, offset, &mut header)?;
+            let length = 8 + u64::from(le32(&header, 4));
+            if length > size - offset {
+                return Err(invalid("skippable frame exceeds input"));
+            }
+            finding.span = Some(Span { offset, length });
+            finding
+                .evidence
+                .push("LZ4/Zstd skippable metadata frame extent checked");
+            Ok(())
+        })();
+        if let Err(error) = checked {
+            finding.failed(error)?;
+        }
+        self.report.findings.push(finding);
+        Ok(())
+    }
+
     fn extract_stream(
         &mut self,
         id: usize,
@@ -1243,6 +1283,7 @@ impl Engine<'_> {
                     }
                     Codec::Bzip2 => "bzip2 end marker and CRCs verified",
                     Codec::Lzip => "lzip end marker, CRC32 and available member sizes verified",
+                    Codec::Lz4Legacy => "legacy LZ4 block framing and decoded block sizes checked",
                     Codec::Snappy => "Snappy framing and chunk checksums verified to bounded EOF",
                     Codec::Zstd => "Zstd frame end and any declared content checksum verified",
                     Codec::Lz4 => "LZ4 frame end, header and any declared checksums verified",

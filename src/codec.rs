@@ -13,6 +13,8 @@ const BLOCK: usize = 32 * 1024;
 pub(crate) const XZ_MAGIC: &[u8; 6] = b"\xfd7zXZ\0";
 pub(crate) const LZIP_MAGIC: &[u8; 4] = b"LZIP";
 pub(crate) const SNAPPY_MAGIC: &[u8; 10] = b"\xff\x06\0\0sNaPpY";
+pub(crate) const LZ4_LEGACY_MAGIC: &[u8; 4] = b"\x02\x21\x4c\x18";
+const LZ4_LEGACY_BLOCK: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Codec {
@@ -24,6 +26,7 @@ pub(crate) enum Codec {
     Bzip2,
     Zstd,
     Lz4,
+    Lz4Legacy,
     Lzip,
     Snappy,
 }
@@ -39,6 +42,7 @@ impl Codec {
             Self::Bzip2 => "bzip2",
             Self::Zstd => "zstd",
             Self::Lz4 => "lz4",
+            Self::Lz4Legacy => "lz4-legacy",
             Self::Lzip => "lzip",
             Self::Snappy => "snappy",
         }
@@ -69,10 +73,10 @@ pub(crate) fn decode(
     if expected_size.is_some_and(|size| size > budget.output_left) {
         return Err(Problem::Limited("decompressed byte budget"));
     }
-    let span = if matches!(codec, Codec::Lz4) {
-        lz4_span(input, span, budget)?
-    } else {
-        span
+    let span = match codec {
+        Codec::Lz4 => lz4_span(input, span, budget)?,
+        Codec::Lz4Legacy => lz4_legacy_span(input, span, budget)?,
+        _ => span,
     };
     let available = span.length.min(budget.decoder_left);
     input.seek(SeekFrom::Start(span.offset))?;
@@ -111,6 +115,7 @@ pub(crate) fn decode(
         Codec::Bzip2 => bzip(&mut data, &mut sink, budget),
         Codec::Zstd => zstd_frame(&mut data, &mut sink, budget),
         Codec::Lz4 => lz4(&mut data, &mut sink, budget),
+        Codec::Lz4Legacy => lz4_legacy(&mut data, &mut sink, budget),
         Codec::Lzip => lzip(&mut data, &mut sink, budget),
         Codec::Snappy => copy(
             &mut snap::read::FrameDecoder::new(&mut data),
@@ -130,13 +135,17 @@ pub(crate) fn decode(
     if available < span.length
         && fetched == available
         && !matches!(result, Err(Problem::Limited(_)))
-        && (result.is_err() || matches!(codec, Codec::Stored | Codec::Lz4 | Codec::Snappy))
+        && (result.is_err()
+            || matches!(
+                codec,
+                Codec::Stored | Codec::Lz4 | Codec::Lz4Legacy | Codec::Snappy
+            ))
     {
         return Err(Problem::Limited("decoder input byte budget"));
     }
     result?;
     let read = fetched - buffered as u64;
-    if matches!(codec, Codec::Lz4) && read != span.length {
+    if matches!(codec, Codec::Lz4 | Codec::Lz4Legacy) && read != span.length {
         return Err(invalid("LZ4 decoder stopped before the frame end"));
     }
     Ok(Decoded {
@@ -450,6 +459,76 @@ fn lz4(source: &mut impl BufRead, sink: &mut Sink, budget: &mut Budget) -> Resul
             Err(error) => return Err(error.into()),
         }
     }
+}
+
+fn lz4_legacy_span(input: &mut File, span: Span, budget: &mut Budget) -> Result<Span, Problem> {
+    let limit = span.offset + span.length;
+    let mut offset = span.offset + 4;
+    let mut blocks = 0;
+    while offset < limit {
+        budget.check_time()?;
+        let mut field = [0; 4];
+        read_lz4_field(input, offset, limit, &mut field, budget)?;
+        let length = le32(&field, 0);
+        if &field == LZ4_LEGACY_MAGIC
+            || &field == b"\x04\x22\x4d\x18"
+            || length & !15 == 0x184d_2a50
+        {
+            break;
+        }
+        offset += 4;
+        if length == 0 {
+            break;
+        }
+        if length as usize > lz4_flex::block::get_maximum_output_size(LZ4_LEGACY_BLOCK)
+            || u64::from(length) > limit - offset
+        {
+            return Err(invalid("invalid or truncated legacy LZ4 block"));
+        }
+        offset += u64::from(length);
+        blocks += 1;
+    }
+    if blocks == 0 {
+        return Err(invalid("empty legacy LZ4 frame"));
+    }
+    Ok(Span {
+        offset: span.offset,
+        length: offset - span.offset,
+    })
+}
+
+fn lz4_legacy(
+    source: &mut impl BufRead,
+    sink: &mut Sink,
+    budget: &mut Budget,
+) -> Result<(), Problem> {
+    let mut field = [0; 4];
+    source.read_exact(&mut field)?;
+    if &field != LZ4_LEGACY_MAGIC {
+        return Err(invalid("invalid legacy LZ4 magic"));
+    }
+    let mut compressed = Vec::new();
+    let mut output = vec![0; LZ4_LEGACY_BLOCK];
+    let mut previous = LZ4_LEGACY_BLOCK;
+    while !source.fill_buf()?.is_empty() {
+        budget.check_time()?;
+        source.read_exact(&mut field)?;
+        let length = le32(&field, 0) as usize;
+        if length == 0 {
+            return Ok(());
+        }
+        if previous != LZ4_LEGACY_BLOCK
+            || length > lz4_flex::block::get_maximum_output_size(LZ4_LEGACY_BLOCK)
+        {
+            return Err(invalid("invalid legacy LZ4 block sequence"));
+        }
+        compressed.resize(length, 0);
+        source.read_exact(&mut compressed)?;
+        previous = lz4_flex::block::decompress_into(&compressed, &mut output)
+            .map_err(|error| invalid(error.to_string()))?;
+        sink.append(&output[..previous], budget)?;
+    }
+    Ok(())
 }
 
 fn read_lz4_field(

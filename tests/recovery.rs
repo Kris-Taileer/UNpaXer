@@ -1610,6 +1610,43 @@ fn new_streams_reject_truncation_and_checksum_corruption() {
 }
 
 #[test]
+fn legacy_lz4_stops_at_skippable_frames_and_preserves_their_payload_search() {
+    let block = lz4_flex::block::compress(PAYLOAD);
+    let mut stream = b"\x02\x21\x4c\x18".to_vec();
+    stream.extend_from_slice(&(block.len() as u32).to_le_bytes());
+    stream.extend_from_slice(&block);
+    let frame_size = stream.len() as u64;
+    let hidden = gzip(b"opaque skippable payload");
+    stream.extend_from_slice(b"\x5e\x2a\x4d\x18");
+    stream.extend_from_slice(&(hidden.len() as u32).to_le_bytes());
+    stream.extend_from_slice(&hidden);
+    let (work, report) = analyze(&stream, Limits::default());
+    let legacy = finding(&report, "lz4-legacy");
+    assert_eq!(
+        legacy.span,
+        Some(Span {
+            offset: 0,
+            length: frame_size
+        })
+    );
+    assert_eq!(artifact(&work, &report, legacy.output.unwrap()), PAYLOAD);
+    let metadata = finding(&report, "skippable-frame");
+    assert_eq!(
+        metadata.span,
+        Some(Span {
+            offset: frame_size,
+            length: 8 + hidden.len() as u64
+        })
+    );
+    assert_eq!(
+        artifact(&work, &report, finding(&report, "gzip").output.unwrap()),
+        b"opaque skippable payload"
+    );
+    let (_, report) = analyze(&stream[..frame_size as usize - 1], Limits::default());
+    assert_eq!(finding(&report, "lz4-legacy").status, Status::Rejected);
+}
+
+#[test]
 fn extracts_riff_and_rf64_wave_samples_with_exact_boundaries() {
     for rf64 in [false, true] {
         let mut wave = if rf64 {
