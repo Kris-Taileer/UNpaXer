@@ -586,6 +586,46 @@ fn extracts_embedded_jpeg_across_a_scan_boundary_and_honors_limits() {
 }
 
 #[test]
+fn jpeg_scanning_ignores_suffixes_of_an_intact_image() {
+    let primary = jpeg(3, b"");
+    let tiny_exif = b"Exif\0\0II*\0\x08\0\0\0\0\0\0\0\0\0";
+    let mut thumbnail = vec![0xff, 0xd8];
+    jpeg_segment(&mut thumbnail, 0xe0, b"JFIF\0");
+    thumbnail.extend_from_slice(&jpeg(2, b"")[2..]);
+    let mut damaged = thumbnail.clone();
+    damaged[..2].copy_from_slice(b"??");
+    let mut input = vec![0xff, 0xd8];
+    jpeg_segment(&mut input, 0xe0, b"JFIF\0");
+    jpeg_segment(&mut input, 0xe1, tiny_exif);
+    let offset = (input.len() + 4) as u64;
+    jpeg_segment(&mut input, 0xe2, &damaged);
+    jpeg_segment(&mut input, 0xe3, b"\xff\xd8");
+    input.extend_from_slice(&primary[2..]);
+
+    let (work, report) = analyze(&input, Limits::default());
+    assert_eq!(report.artifacts.len(), 2);
+    let recovered: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.format == "image-signature-repair")
+        .collect();
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].source, 0);
+    assert_eq!(recovered[0].status, Status::Complete);
+    assert_eq!(
+        recovered[0].span,
+        Some(Span {
+            offset,
+            length: thumbnail.len() as u64
+        })
+    );
+    assert_eq!(
+        artifact(&work, &report, recovered[0].output.unwrap()),
+        thumbnail
+    );
+}
+
+#[test]
 fn rejects_truncated_jpegs_and_unframed_marker_pairs() {
     let image = jpeg(3, b"");
     for candidate in [&image[..image.len() - 2], b"\xff\xd8\xff\xd9".as_slice()] {

@@ -152,9 +152,16 @@ struct Coverage {
     data: BTreeMap<u64, u64>,
     zip_headers: std::collections::HashSet<u64>,
     tar_headers: std::collections::HashSet<u64>,
+    root_jpeg_end: Option<u64>,
 }
 
 impl Coverage {
+    fn is_root_jpeg_suffix(&self, kind: image::Kind, span: Span) -> bool {
+        matches!(kind, image::Kind::Jpeg)
+            && span.offset != 0
+            && self.root_jpeg_end == Some(span.offset + span.length)
+    }
+
     fn covers(&self, start: u64, last: u64) -> bool {
         self.data
             .range(..=start)
@@ -762,7 +769,9 @@ impl Engine<'_> {
                 Format::Wrp => self.extract_wrp(id, input, size, offset, false)?,
                 Format::Stream(codec) => self.extract_stream(id, input, size, offset, codec)?,
                 Format::Hexdump => self.extract_hexdump(id, input, size, offset)?,
-                Format::Image(kind) => self.extract_image(id, input, size, offset, kind)?,
+                Format::Image(kind) => {
+                    self.extract_image(id, input, size, offset, kind, covered)?
+                }
             };
             if let Some(span) = output_range {
                 cover(&mut covered.data, span);
@@ -1222,9 +1231,10 @@ impl Engine<'_> {
         size: u64,
         offset: u64,
         kind: image::Kind,
+        covered: &mut Coverage,
     ) -> io::Result<Option<Span>> {
         if kind.damaged() {
-            return self.repair_image(id, input, size, offset, kind);
+            return self.repair_image(id, input, size, offset, kind, covered);
         }
         let mut finding = Finding::new(id, kind.name(), offset);
         let image = match image::probe(input, size, offset, kind, &mut self.budget) {
@@ -1237,12 +1247,18 @@ impl Engine<'_> {
             }
         };
         let span = image.span;
+        if covered.is_root_jpeg_suffix(image.kind, span) {
+            return Ok(None);
+        }
         finding.format = image.kind.name();
         finding.span = Some(span);
         finding.image = Some(image.info);
         finding.jpeg = image.jpeg;
         finding.evidence.push(image.evidence);
         if offset == 0 {
+            if matches!(kind, image::Kind::Jpeg) {
+                covered.root_jpeg_end = Some(span.length);
+            }
             self.report.findings.push(finding);
             self.extract_image_metadata(id, input, span, image.kind)?;
             if self.report.stego_analysis
@@ -1523,6 +1539,7 @@ impl Engine<'_> {
         size: u64,
         offset: u64,
         kind: image::Kind,
+        covered: &Coverage,
     ) -> io::Result<Option<Span>> {
         let mut finding = Finding::new(id, "image-signature-repair", offset);
         let repaired = image::probe_repair(input, size, offset, kind, &mut self.budget);
@@ -1534,6 +1551,9 @@ impl Engine<'_> {
                 return Ok(None);
             }
         };
+        if covered.is_root_jpeg_suffix(kind, span) {
+            return Ok(None);
+        }
         finding.span = Some(span);
         let result = (|| {
             let mut bytes = archive::archive_bytes(input, span, &mut self.budget)?;
