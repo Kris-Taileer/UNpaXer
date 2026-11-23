@@ -60,6 +60,62 @@ fn cli_recovers_nested_payload_from_damaged_zip_in_pe() {
 }
 
 #[test]
+fn recovers_zeroed_local_zip_fields_only_with_valid_payloads() {
+    let name = b"config";
+    let (zip, _) = zip(&[(name, PAYLOAD, 0), (b"other", b"other data", 8)]);
+    let start = 17;
+    let data_start = start + 30 + name.len();
+    for change in [None, Some(data_start), Some(start + 14)] {
+        let mut input = vec![0x88; start];
+        input.extend_from_slice(&zip);
+        input[start..start + 4].fill(0);
+        input[start + 14..start + 26].fill(0);
+        if let Some(index) = change {
+            input[index] ^= 1;
+        }
+        let (work, report) = analyze(&input, Limits::default());
+        let entry = finding(&report, "zip-entry");
+        assert_eq!(entry.container_offset, Some(start as u64));
+        if change.is_none() {
+            assert_eq!(entry.status, Status::Complete);
+            assert_eq!(
+                entry.span,
+                Some(Span {
+                    offset: data_start as u64,
+                    length: PAYLOAD.len() as u64,
+                })
+            );
+            assert!(
+                entry
+                    .evidence
+                    .contains(&"zeroed local ZIP CRC or sizes recovered from central directory")
+            );
+            assert_eq!(artifact(&work, &report, entry.output.unwrap()), PAYLOAD);
+        } else {
+            assert_eq!(entry.status, Status::Rejected);
+            assert!(entry.output.is_none());
+        }
+        let sibling = report
+            .findings
+            .iter()
+            .find(|f| f.name.as_deref() == Some("other"))
+            .unwrap();
+        assert_eq!(
+            artifact(&work, &report, sibling.output.unwrap()),
+            b"other data"
+        );
+        assert_eq!(
+            report
+                .findings
+                .iter()
+                .filter(|f| f.format == "zip-entry")
+                .count(),
+            2
+        );
+    }
+}
+
+#[test]
 fn bad_zip_member_does_not_hide_a_valid_sibling() {
     let (mut archive, _) = zip(&[(b"bad", b"damaged data", 0), (b"good", PAYLOAD, 8)]);
     archive[33] ^= 1;

@@ -15,6 +15,7 @@ pub(crate) struct Archive {
     pub span: Span,
     pub entries: Vec<Entry>,
     central_offset: u64,
+    local_headers: Vec<u64>,
 }
 
 pub(crate) struct Entry {
@@ -33,6 +34,7 @@ pub(crate) struct Entry {
 pub(crate) struct Member {
     pub data: Span,
     pub damaged_signature: Option<[u8; 4]>,
+    pub recovered_local_fields: bool,
 }
 
 impl Archive {
@@ -126,6 +128,9 @@ impl Archive {
                 "unexpected records follow the ZIP central directory",
             ));
         }
+        let mut local_headers: Vec<_> = entries.iter().map(|entry| entry.header_offset).collect();
+        local_headers.sort_unstable();
+        local_headers.dedup();
         Ok(Self {
             span: Span {
                 offset: first_header,
@@ -133,6 +138,7 @@ impl Archive {
             },
             entries,
             central_offset,
+            local_headers,
         })
     }
 
@@ -145,18 +151,36 @@ impl Archive {
             return Err(invalid("ZIP local and central headers disagree"));
         }
         let descriptor = entry.flags & 8 != 0;
+        let mut recovered_local_fields = false;
         for (local, expected) in [
             (u64::from(local.crc), u64::from(entry.crc)),
             (local.compressed, entry.compressed),
             (local.size, entry.size),
         ] {
-            if !(local == expected || (descriptor && local == 0)) {
+            if local == expected {
+                continue;
+            }
+            if local != 0 {
                 return Err(invalid(
                     "ZIP local sizes or CRC disagree with the directory",
                 ));
             }
+            recovered_local_fields |= !descriptor;
         }
-        if entry.compressed > self.central_offset - local.data
+        let end = if recovered_local_fields {
+            let next = self
+                .local_headers
+                .partition_point(|&offset| offset <= entry.header_offset);
+            self.local_headers
+                .get(next)
+                .copied()
+                .unwrap_or(self.central_offset)
+        } else {
+            self.central_offset
+        };
+        if end
+            .checked_sub(local.data)
+            .is_none_or(|length| entry.compressed > length)
             || (entry.method == 0 && entry.size != entry.compressed)
         {
             return Err(invalid("invalid ZIP compressed data range"));
@@ -167,6 +191,7 @@ impl Archive {
                 length: entry.compressed,
             },
             damaged_signature: (&local.signature != LOCAL).then_some(local.signature),
+            recovered_local_fields,
         })
     }
 }

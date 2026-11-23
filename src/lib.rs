@@ -862,16 +862,24 @@ impl Engine<'_> {
         let codec = entry.codec()?;
         let member = archive.member(input, entry)?;
         finding.span = Some(member.data);
-        finding
-            .evidence
-            .push("matching local and central ZIP metadata");
+        if !member.recovered_local_fields {
+            finding
+                .evidence
+                .push("matching local and central ZIP metadata");
+        }
         if let Some(before) = member.damaged_signature {
             finding
                 .evidence
                 .push("local ZIP signature inferred from central directory");
             finding.repair = Some(repair(entry.header_offset, before, "504b0304"));
         }
-        self.decode_zip_entry(id, input, member.data, entry, codec, finding)
+        self.decode_zip_entry(id, input, member.data, entry, codec, finding)?;
+        if member.recovered_local_fields {
+            finding
+                .evidence
+                .push("zeroed local ZIP CRC or sizes recovered from central directory");
+        }
+        Ok(())
     }
 
     fn decode_zip_entry(
@@ -1436,7 +1444,14 @@ impl Engine<'_> {
                     {
                         Ok(archive) if archive.span.offset == 0 && !archive.entries.is_empty() => {
                             for entry in &archive.entries {
-                                archive.member(&mut temporary, entry)?;
+                                if archive
+                                    .member(&mut temporary, entry)?
+                                    .recovered_local_fields
+                                {
+                                    return Err(invalid(
+                                        "derived ZIP has unverified erased local fields",
+                                    ));
+                                }
                             }
                             return Ok((archive.span.length as usize, "zip"));
                         }
