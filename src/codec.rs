@@ -11,6 +11,7 @@ use crate::{Budget, Problem, Span, invalid, le16, le32};
 
 const BLOCK: usize = 32 * 1024;
 pub(crate) const XZ_MAGIC: &[u8; 6] = b"\xfd7zXZ\0";
+pub(crate) const LZIP_MAGIC: &[u8; 4] = b"LZIP";
 
 #[derive(Clone, Copy)]
 pub(crate) enum Codec {
@@ -22,6 +23,7 @@ pub(crate) enum Codec {
     Bzip2,
     Zstd,
     Lz4,
+    Lzip,
 }
 
 impl Codec {
@@ -35,6 +37,7 @@ impl Codec {
             Self::Bzip2 => "bzip2",
             Self::Zstd => "zstd",
             Self::Lz4 => "lz4",
+            Self::Lzip => "lzip",
         }
     }
 }
@@ -105,6 +108,7 @@ pub(crate) fn decode(
         Codec::Bzip2 => bzip(&mut data, &mut sink, budget),
         Codec::Zstd => zstd_frame(&mut data, &mut sink, budget),
         Codec::Lz4 => lz4(&mut data, &mut sink, budget),
+        Codec::Lzip => lzip(&mut data, &mut sink, budget),
     };
     let buffered = data.buffer().len();
     let fetched = available - limited.limit();
@@ -272,6 +276,64 @@ fn xz(source: &mut impl BufRead, sink: &mut Sink, budget: &mut Budget) -> Result
             end,
         )
     })
+}
+
+fn lzip(source: &mut impl BufRead, sink: &mut Sink, budget: &mut Budget) -> Result<(), Problem> {
+    use xz2::stream::{Action, Error, Status, Stream};
+
+    let mut header = [0; 6];
+    source.read_exact(&mut header)?;
+    if &header[..4] != LZIP_MAGIC || !matches!(header[4], 0 | 1) {
+        return Err(invalid("invalid lzip signature or version"));
+    }
+    let power = header[5] & 31;
+    if !(12..=29).contains(&power) {
+        return Err(invalid("invalid lzip dictionary size"));
+    }
+    let base = 1u32 << power;
+    let dictionary = base - (base / 16) * u32::from(header[5] >> 5);
+    if dictionary < 4096 {
+        return Err(invalid("invalid lzip dictionary size"));
+    }
+    let mut alone = [0xff; 13];
+    alone[0] = 0x5d;
+    alone[1..5].copy_from_slice(&dictionary.to_le_bytes());
+    let mut decoder =
+        Stream::new_lzma_decoder(128 * 1024 * 1024).map_err(|error| invalid(error.to_string()))?;
+    drive(
+        &mut Cursor::new(alone).chain(&mut *source),
+        sink,
+        budget,
+        |input, output| {
+            let read = decoder.total_in();
+            let written = decoder.total_out();
+            let result = match decoder.process(input, output, Action::Run) {
+                Ok(status) => Ok(status == Status::StreamEnd),
+                Err(Error::MemLimit) => Err(Problem::Limited("lzip decoder memory budget")),
+                Err(error) => Err(invalid(error.to_string())),
+            };
+            (
+                decoder.total_in() - read,
+                decoder.total_out() - written,
+                result,
+            )
+        },
+    )?;
+    let mut trailer = [0; 12];
+    source.read_exact(&mut trailer)?;
+    let size = u64::from_le_bytes(trailer[4..].try_into().unwrap());
+    if size != sink.size || le32(&trailer, 0) != sink.crc.clone().finalize() {
+        return Err(invalid("lzip CRC or uncompressed size mismatch"));
+    }
+    if header[4] == 1 {
+        let mut member_size = [0; 8];
+        source.read_exact(&mut member_size)?;
+        let member_size = u64::from_le_bytes(member_size);
+        if member_size != decoder.total_in() - alone.len() as u64 + 26 {
+            return Err(invalid("lzip member size mismatch"));
+        }
+    }
+    Ok(())
 }
 
 fn bzip(source: &mut impl BufRead, sink: &mut Sink, budget: &mut Budget) -> Result<(), Problem> {

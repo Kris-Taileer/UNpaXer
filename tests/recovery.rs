@@ -1392,6 +1392,48 @@ fn new_streams_reject_truncation_and_checksum_corruption() {
 }
 
 #[test]
+fn lzip_carves_verified_members_without_consuming_the_carrier_tail() {
+    use xz2::stream::{LzmaOptions, Stream};
+
+    for version in [0, 1] {
+        let mut options = LzmaOptions::new_preset(3).unwrap();
+        options.dict_size(1 << 20);
+        let stream = Stream::new_lzma_encoder(&options).unwrap();
+        let mut encoder = xz2::write::XzEncoder::new_stream(Vec::new(), stream);
+        encoder.write_all(PAYLOAD).unwrap();
+        let encoded = encoder.finish().unwrap();
+        let mut member = b"LZIP".to_vec();
+        member.extend_from_slice(&[version, 20]);
+        member.extend_from_slice(&encoded[13..]);
+        member.extend_from_slice(&crc32fast::hash(PAYLOAD).to_le_bytes());
+        member.extend_from_slice(&(PAYLOAD.len() as u64).to_le_bytes());
+        if version == 1 {
+            member.extend_from_slice(&((member.len() + 8) as u64).to_le_bytes());
+        }
+        let mut input = b"prefix".to_vec();
+        let offset = input.len() as u64;
+        input.extend_from_slice(&member);
+        input.extend_from_slice(b"unrelated");
+        let (work, report) = analyze(&input, Limits::default());
+        let result = finding(&report, "lzip");
+        assert_eq!(result.status, Status::Complete);
+        assert_eq!(
+            result.span,
+            Some(Span {
+                offset,
+                length: member.len() as u64
+            })
+        );
+        assert_eq!(artifact(&work, &report, result.output.unwrap()), PAYLOAD);
+        let checksum = offset as usize + 6 + encoded.len() - 13;
+        input[checksum] ^= 1;
+        let (_, rejected) = analyze(&input, Limits::default());
+        assert_eq!(finding(&rejected, "lzip").status, Status::Rejected);
+        assert_eq!(rejected.artifacts.len(), 1);
+    }
+}
+
+#[test]
 fn repairs_embedded_gzip_only_after_checking_its_trailer() {
     let mut stream = gzip(PAYLOAD);
     stream[..2].copy_from_slice(b"??");
