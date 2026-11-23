@@ -1099,6 +1099,9 @@ impl Engine<'_> {
             archive::Kind::Cab => "Cabinet header and declared byte range checked",
             archive::Kind::Xar => "XAR table of contents and declared heap ranges checked",
             archive::Kind::Compress => "Unix compress header checked; stream has no checksum",
+            archive::Kind::Iso => {
+                "ISO 9660 duplicated volume fields, root range and terminator checked"
+            }
             _ => "archive header checksums and byte range verified",
         });
         self.extract_from_native_reader(id, input, kind, span, finding)

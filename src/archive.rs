@@ -6,8 +6,10 @@ use std::time::{Duration, Instant};
 
 use crate::{Budget, Problem, Span, invalid, le16, le32, read_at};
 
+mod iso;
 mod records;
 mod xar;
+pub(crate) use iso::{MARKER as ISO_MARKER, MARKER_OFFSET as ISO_MARKER_OFFSET};
 pub(crate) use records::{AR, CAB, CPIO_CRC, CPIO_HEADER_LEN, NEWC};
 pub(crate) use xar::MAGIC as XAR;
 
@@ -31,6 +33,7 @@ pub(crate) enum Kind {
     Cab,
     Xar,
     Compress,
+    Iso,
 }
 
 impl Kind {
@@ -46,6 +49,7 @@ impl Kind {
             Self::Cab => "cab",
             Self::Xar => "xar",
             Self::Compress => "compress",
+            Self::Iso => "iso9660",
         }
     }
 
@@ -61,6 +65,7 @@ impl Kind {
             Self::Cab => "cab-entry",
             Self::Xar => "xar-entry",
             Self::Compress => "compress-data",
+            Self::Iso => "iso-entry",
         }
     }
 }
@@ -92,6 +97,7 @@ pub(crate) fn probe(
         Kind::Cpio => (Kind::Cpio, records::cpio(&mut source)?),
         Kind::Cab => (Kind::Cab, records::cab(&mut source)?),
         Kind::Xar => (Kind::Xar, xar::probe(&mut source)?),
+        Kind::Iso => (Kind::Iso, iso::probe(&mut source)?),
         Kind::Compress => {
             let header = source.read::<3>(0)?;
             if !header.starts_with(COMPRESS)
@@ -315,6 +321,7 @@ unsafe extern "C" {
     fn archive_read_support_format_cpio(handle: *mut Handle) -> c_int;
     fn archive_read_support_format_cab(handle: *mut Handle) -> c_int;
     fn archive_read_support_format_xar(handle: *mut Handle) -> c_int;
+    fn archive_read_support_format_iso9660(handle: *mut Handle) -> c_int;
     fn archive_read_support_filter_compress(handle: *mut Handle) -> c_int;
     fn archive_read_support_format_raw(handle: *mut Handle) -> c_int;
     fn archive_read_set_seek_callback(handle: *mut Handle, seek: SeekCallback) -> c_int;
@@ -486,6 +493,7 @@ impl<'source, 'file> Reader<'source, 'file> {
                 Kind::Cpio => archive_read_support_format_cpio(handle),
                 Kind::Cab => archive_read_support_format_cab(handle),
                 Kind::Xar => archive_read_support_format_xar(handle),
+                Kind::Iso => archive_read_support_format_iso9660(handle),
                 Kind::Compress => {
                     let filter = archive_read_support_filter_compress(handle);
                     if filter == 0 {

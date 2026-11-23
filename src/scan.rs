@@ -48,7 +48,7 @@ pub(crate) struct Candidate {
     pub format: Format,
 }
 
-static FINDERS: LazyLock<[(Finder<'static>, Format); 23]> = LazyLock::new(|| {
+static FINDERS: LazyLock<[(Finder<'static>, Format); 24]> = LazyLock::new(|| {
     use Format::*;
     [
         (Finder::new(zip::END), ZipEnd),
@@ -59,6 +59,10 @@ static FINDERS: LazyLock<[(Finder<'static>, Format); 23]> = LazyLock::new(|| {
         (Finder::new(archive::AR), Archive(archive::Kind::Ar)),
         (Finder::new(archive::CAB), Archive(archive::Kind::Cab)),
         (Finder::new(archive::XAR), Archive(archive::Kind::Xar)),
+        (
+            Finder::new(archive::ISO_MARKER),
+            Archive(archive::Kind::Iso),
+        ),
         (Finder::new(compound::MAGIC), Compound),
         (Finder::new(rpm::MAGIC), Rpm),
         (Finder::new(media::ID3), Media(media::Format::Id3)),
@@ -265,13 +269,14 @@ fn search_segment(source: &[u8], start: usize, end: usize, base: u64, limit: usi
             {
                 continue;
             }
-            let mut offset = base + found as u64;
-            if matches!(format, Format::Tar) {
-                let Some(start) = offset.checked_sub(tar::MAGIC_OFFSET) else {
-                    continue;
-                };
-                offset = start;
-            }
+            let displacement = match format {
+                Format::Tar => tar::MAGIC_OFFSET,
+                Format::Archive(archive::Kind::Iso) => archive::ISO_MARKER_OFFSET,
+                _ => 0,
+            };
+            let Some(offset) = (base + found as u64).checked_sub(displacement) else {
+                continue;
+            };
             if hits.len() == limit {
                 return (hits, true, Vec::new());
             }

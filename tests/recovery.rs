@@ -507,6 +507,49 @@ fn validates_an_embedded_cabinet_and_its_declared_extent() {
 }
 
 #[test]
+#[ignore = "requires mkisofs to generate an ISO with Rock Ridge and Joliet"]
+fn extracts_an_embedded_iso_and_follows_its_nested_archive() {
+    let work = tempfile::tempdir().unwrap();
+    let root = work.path().join("contents");
+    fs::create_dir(&root).unwrap();
+    let package = zip(&[(b"config.txt", PAYLOAD, 8)]).0;
+    fs::write(root.join("nested archive.zip"), &package).unwrap();
+    let output = Command::new("mkisofs")
+        .current_dir(&root)
+        .args(["-quiet", "-R", "-J", "-o", "../fixture.iso", "."])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let iso = fs::read(work.path().join("fixture.iso")).unwrap();
+    let mut input = b"carrier prefix".to_vec();
+    let offset = input.len() as u64;
+    input.extend_from_slice(&iso);
+    input.extend_from_slice(b"carrier suffix");
+    let (work, report) = analyze(&input, Limits::default());
+    let volume = finding(&report, "iso9660");
+    assert_eq!(volume.status, Status::Complete);
+    assert_eq!(
+        volume.span,
+        Some(Span {
+            offset,
+            length: iso.len() as u64
+        })
+    );
+    let member = report
+        .findings
+        .iter()
+        .find(|f| f.format == "iso-entry" && f.output.is_some())
+        .unwrap();
+    assert_eq!(member.name.as_deref(), Some("nested archive.zip"));
+    assert_eq!(artifact(&work, &report, member.output.unwrap()), package);
+    let entry = finding(&report, "zip-entry");
+    assert_eq!(Some(entry.source), member.output);
+    assert_eq!(artifact(&work, &report, entry.output.unwrap()), PAYLOAD);
+    let (_, report) = analyze(&iso[..iso.len() - 1], Limits::default());
+    assert_eq!(finding(&report, "iso9660").status, Status::Rejected);
+}
+
+#[test]
 #[ignore = "requires bsdtar with XAR writing support"]
 fn xar_uses_its_toc_to_bound_an_embedded_package() {
     let build = tempfile::tempdir().unwrap();
