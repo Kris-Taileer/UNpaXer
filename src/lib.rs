@@ -5,6 +5,7 @@ mod disk;
 mod executable;
 mod fat;
 mod filesystem;
+mod fit;
 mod hexdump;
 mod image;
 mod jpeg;
@@ -840,6 +841,10 @@ impl Engine<'_> {
                     None
                 }
                 Format::AndroidSparse => self.extract_sparse(id, input, size, offset)?,
+                Format::Fit => {
+                    self.extract_fit(id, input, size, offset)?;
+                    None
+                }
                 Format::Squashfs => {
                     self.extract_squashfs(id, input, size, offset)?;
                     None

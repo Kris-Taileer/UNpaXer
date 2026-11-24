@@ -1611,6 +1611,102 @@ fn new_streams_reject_truncation_and_checksum_corruption() {
 
 #[test]
 #[cfg(target_os = "linux")]
+#[ignore = "requires dtc to build test trees"]
+fn fit_verifies_inline_and_external_components_at_arbitrary_offsets() {
+    use sha2::{Digest, Sha256};
+
+    let setup = tempfile::tempdir().unwrap();
+    fs::write(setup.path().join("payload"), PAYLOAD).unwrap();
+    let compile = |source: &str| {
+        fs::write(setup.path().join("tree.dts"), source).unwrap();
+        let command = Command::new("dtc")
+            .current_dir(setup.path())
+            .args(["-q", "-I", "dts", "-O", "dtb", "tree.dts"])
+            .output()
+            .unwrap();
+        assert!(command.status.success(), "{:?}", command.stderr);
+        command.stdout
+    };
+    let digest = Sha256::digest(PAYLOAD)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    for (property, external) in [
+        (r#"data = /incbin/("payload");"#.to_owned(), None),
+        (
+            format!("data-size = <{}>; data-position = <2048>;", PAYLOAD.len()),
+            Some((true, 2048)),
+        ),
+        (
+            format!("data-size = <{}>; data-offset = <32>;", PAYLOAD.len()),
+            Some((false, 32)),
+        ),
+    ] {
+        let source = format!(
+            r#"/dts-v1/; / {{ images {{ payload {{ {property} hash-1 {{ algo = "sha256"; value = [{digest}]; }}; }}; }}; }};"#
+        );
+        let mut tree = compile(&source);
+        let start = match external {
+            Some((absolute, position)) => {
+                let start = if absolute {
+                    position
+                } else {
+                    tree.len().next_multiple_of(4) + position
+                };
+                tree.resize(start, 0);
+                tree.extend_from_slice(PAYLOAD);
+                start
+            }
+            None => tree
+                .windows(PAYLOAD.len())
+                .position(|bytes| bytes == PAYLOAD)
+                .unwrap(),
+        };
+        let mut container = b"before".to_vec();
+        let offset = container.len() as u64;
+        container.extend(&tree);
+        container.extend(b"after");
+        let (work, report) = analyze(&container, Limits::default());
+        let fit = finding(&report, "fit");
+        assert_eq!(fit.status, Status::Complete, "{:?}", report.findings);
+        assert_eq!(
+            fit.span,
+            Some(Span {
+                offset,
+                length: tree.len() as u64
+            })
+        );
+        let image = finding(&report, "fit-image");
+        assert_eq!(image.container_offset, Some(offset));
+        assert_eq!(
+            image.span,
+            Some(Span {
+                offset: offset + start as u64,
+                length: PAYLOAD.len() as u64
+            })
+        );
+        assert_eq!(artifact(&work, &report, image.output.unwrap()), PAYLOAD);
+        container[offset as usize + start] ^= 1;
+        let (_, broken) = analyze(&container, Limits::default());
+        assert_eq!(finding(&broken, "fit").status, Status::Partial);
+        assert_eq!(finding(&broken, "fit-image").status, Status::Rejected);
+        assert_eq!(broken.artifacts.len(), 1);
+    }
+    let (_, report) = analyze(
+        &compile(r#"/dts-v1/; / { compatible = "test,board"; };"#),
+        Limits::default(),
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .all(|finding| finding.format != "fit")
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
 #[ignore = "requires mksquashfs, 7-Zip and Bubblewrap"]
 fn squashfs_extracts_only_regular_files_from_its_declared_extent() {
     let setup = tempfile::tempdir().unwrap();
