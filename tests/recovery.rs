@@ -1610,6 +1610,67 @@ fn new_streams_reject_truncation_and_checksum_corruption() {
 }
 
 #[test]
+fn embedded_pe_and_elf_are_carved_at_validated_file_boundaries() {
+    let mut pe = pe();
+    put32(&mut pe, 0x98 + 108, 5);
+    put32(&mut pe, 0x98 + 144, 1024);
+    put32(&mut pe, 0x98 + 148, 16);
+    pe.extend_from_slice(b"\x10\0\0\0\0\x02\x02\0testcert");
+
+    let mut elf = vec![0; 360];
+    elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+    put16(&mut elf, 16, 2);
+    put16(&mut elf, 18, 62);
+    put32(&mut elf, 20, 1);
+    put32(&mut elf, 32, 64);
+    put32(&mut elf, 40, 224);
+    put16(&mut elf, 52, 64);
+    put16(&mut elf, 54, 56);
+    put16(&mut elf, 56, 1);
+    put16(&mut elf, 58, 64);
+    put16(&mut elf, 60, 2);
+    put32(&mut elf, 64, 1);
+    put32(&mut elf, 96, 160);
+    put32(&mut elf, 104, 160);
+    put32(&mut elf, 224 + 64 + 4, 1);
+    put32(&mut elf, 224 + 64 + 24, 352);
+    put32(&mut elf, 224 + 64 + 32, 8);
+    elf[352..].copy_from_slice(b"sectdata");
+
+    for (format, binary) in [("embedded-pe", pe), ("embedded-elf", elf)] {
+        let mut input = b"some unaligned prefix".to_vec();
+        let offset = input.len() as u64;
+        input.extend_from_slice(&binary);
+        input.extend_from_slice(b"unrelated trailer");
+        let (work, report) = analyze(&input, Limits::default());
+        let found = finding(&report, format);
+        assert_eq!(found.status, Status::Complete, "{:?}", found.detail);
+        assert_eq!(
+            found.span,
+            Some(Span {
+                offset,
+                length: binary.len() as u64
+            })
+        );
+        assert_eq!(artifact(&work, &report, found.output.unwrap()), binary);
+        assert_eq!(
+            report
+                .findings
+                .iter()
+                .filter(|finding| finding.format == format)
+                .count(),
+            1
+        );
+        let (_, report) = analyze(
+            &input[..offset as usize + binary.len() - 9],
+            Limits::default(),
+        );
+        assert_eq!(finding(&report, format).status, Status::Rejected);
+        assert_eq!(report.artifacts.len(), 1);
+    }
+}
+
+#[test]
 fn pe_resources_preserve_names_languages_and_payload_ranges() {
     let mut binary = pe();
     let optional = 0x98;

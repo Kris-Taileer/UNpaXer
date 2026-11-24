@@ -35,6 +35,7 @@ pub(crate) enum Format {
     AndroidSparse,
     Fit,
     Squashfs,
+    Executable { elf: bool },
     Pdf,
     Image(image::Kind),
 }
@@ -55,7 +56,7 @@ pub(crate) struct Candidate {
     pub format: Format,
 }
 
-static FINDERS: LazyLock<[(Finder<'static>, Format); 34]> = LazyLock::new(|| {
+static FINDERS: LazyLock<[(Finder<'static>, Format); 36]> = LazyLock::new(|| {
     use Format::*;
     [
         (Finder::new(zip::END), ZipEnd),
@@ -76,6 +77,8 @@ static FINDERS: LazyLock<[(Finder<'static>, Format); 34]> = LazyLock::new(|| {
         (Finder::new(sparse::MAGIC), AndroidSparse),
         (Finder::new(fit::MAGIC), Fit),
         (Finder::new(squashfs::MAGIC), Squashfs),
+        (Finder::new(b"MZ"), Executable { elf: false }),
+        (Finder::new(b"\x7fELF"), Executable { elf: true }),
         (Finder::new(media::ID3), Media(media::Format::Id3)),
         (Finder::new(media::FLAC), Media(media::Format::Flac)),
         (Finder::new(media::wave::MARKER), Wave),
@@ -280,6 +283,8 @@ fn search_segment(source: &[u8], start: usize, end: usize, base: u64, limit: usi
         let width = match format {
             Format::Media(format) => format.lookahead(),
             Format::MediaContainer(media::container::Format::Ogg) => 6,
+            Format::Executable { elf: false } => 64,
+            Format::Executable { elf: true } => 16,
             _ if cpio => archive::CPIO_HEADER_LEN,
             _ => finder.needle().len(),
         };
@@ -324,6 +329,30 @@ fn search_segment(source: &[u8], start: usize, end: usize, base: u64, limit: usi
                         continue;
                     }
                     1
+                }
+                Format::Executable { elf } => {
+                    if base + found as u64 == 0 {
+                        continue;
+                    }
+                    let header = &block[found..found + width];
+                    if *elf {
+                        if !matches!(header[4], 1 | 2)
+                            || !matches!(header[5], 1 | 2)
+                            || header[6] != 1
+                        {
+                            continue;
+                        }
+                    } else {
+                        let position = crate::le32(header, 60) as usize;
+                        if !(64..=16 * 1024 * 1024).contains(&position)
+                            || block
+                                .get(found + position..found + position + 4)
+                                .is_some_and(|magic| magic != b"PE\0\0")
+                        {
+                            continue;
+                        }
+                    }
+                    0
                 }
                 _ => 0,
             };

@@ -1,9 +1,9 @@
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom};
 
 use serde::Serialize;
 
-use crate::{Budget, Problem, Span, le16, le32, read_at};
+use crate::{Budget, Codec, Engine, Finding, Problem, Span, invalid, le16, le32, range, read_at};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -67,6 +67,7 @@ impl PeImage {
 pub(crate) struct Executable {
     pub kind: Kind,
     pub pe: Option<PeImage>,
+    extent: u64,
     pub upx_section: Option<u64>,
     pub upx_pe: Option<PackedPe>,
 }
@@ -80,19 +81,19 @@ pub(crate) struct PackedPe {
 }
 
 pub(crate) fn probe(
-    input: &mut File,
+    input: &mut (impl Read + Seek),
     size: u64,
     prefix: &[u8; 4],
     budget: &Budget,
 ) -> Result<Option<Executable>, Problem> {
     if prefix == b"\x7fELF" {
-        return elf(input, size, budget);
+        return elf(input, size, budget, false);
     }
     pe(input, size, prefix, budget)
 }
 
 fn pe(
-    input: &mut File,
+    input: &mut (impl Read + Seek),
     size: u64,
     prefix: &[u8; 4],
     budget: &Budget,
@@ -219,6 +220,7 @@ fn pe(
             magic,
         },
         pe: Some(pe),
+        extent: end,
         upx_section: upx0.zip(upx1).map(|((offset, _), _)| offset),
         upx_pe: upx0
             .zip(upx1)
@@ -231,7 +233,12 @@ fn pe(
     }))
 }
 
-fn elf(input: &mut File, size: u64, budget: &Budget) -> Result<Option<Executable>, Problem> {
+fn elf(
+    input: &mut (impl Read + Seek),
+    size: u64,
+    budget: &Budget,
+    complete_extent: bool,
+) -> Result<Option<Executable>, Problem> {
     if size < 52 {
         return Ok(None);
     }
@@ -275,24 +282,90 @@ fn elf(input: &mut File, size: u64, budget: &Budget) -> Result<Option<Executable
         return Ok(None);
     }
 
+    let mut end = ph_start + ph_count * ph_len;
     let mut has_load = false;
     let mut program = [0; 56];
     input.seek(SeekFrom::Start(ph_start))?;
     for _ in 0..ph_count {
         budget.check_time()?;
         input.read_exact(&mut program[..ph_len as usize])?;
-        if read(&program, 0, 4) != 1 {
+        let kind = read(&program, 0, 4);
+        if kind == 0 || kind != 1 && !complete_extent {
             continue;
         }
         let (offset_at, filesz_at) = if class == 1 { (4, 16) } else { (8, 32) };
         let offset = read(&program, offset_at, field_width);
         let len = read(&program, filesz_at, field_width);
-        if len > read(&program, filesz_at + field_width, field_width)
-            || offset.checked_add(len).is_none_or(|end| end > size)
+        if kind == 1
+            && (len > read(&program, filesz_at + field_width, field_width) || offset > size)
         {
             return Ok(None);
         }
-        has_load = true;
+        if len != 0 {
+            let Some(position) = offset.checked_add(len).filter(|&position| position <= size)
+            else {
+                return Ok(None);
+            };
+            end = end.max(position);
+        }
+        has_load |= kind == 1;
+    }
+    if has_load && complete_extent {
+        let (start_at, width_at, count_at, expected, payload_at) = if class == 1 {
+            (32, 46, 48, 40, 16)
+        } else {
+            (40, 58, 60, 64, 24)
+        };
+        let start = read(&header, start_at, field_width);
+        let width = read(&header, width_at, 2);
+        let mut count = read(&header, count_at, 2);
+        if start == 0 && count != 0 {
+            return Ok(None);
+        }
+        if start != 0 {
+            if start < header_size || width != expected || start.saturating_add(width) > size {
+                return Ok(None);
+            }
+            let mut section = [0; 64];
+            let section = &mut section[..width as usize];
+            read_at(input, start, section)?;
+            if read(section, 4, 4) != 0 {
+                return Ok(None);
+            }
+            if count == 0 {
+                count = read(section, payload_at + field_width, field_width);
+            }
+            if count == 0 {
+                return Ok(None);
+            }
+            if count > 4096 {
+                return Err(Problem::Limited("ELF section count"));
+            }
+            let Some(section_end) = start
+                .checked_add(count * width)
+                .filter(|&position| position <= size)
+            else {
+                return Ok(None);
+            };
+            end = end.max(section_end);
+            for _ in 1..count {
+                budget.check_time()?;
+                input.read_exact(section)?;
+                if read(section, 4, 4) == 8 {
+                    continue;
+                }
+                let offset = read(section, payload_at, field_width);
+                let len = read(section, payload_at + field_width, field_width);
+                if len != 0 {
+                    let Some(position) =
+                        offset.checked_add(len).filter(|&position| position <= size)
+                    else {
+                        return Ok(None);
+                    };
+                    end = end.max(position);
+                }
+            }
+        }
     }
     Ok(has_load.then_some(Executable {
         kind: Kind::Elf {
@@ -301,7 +374,113 @@ fn elf(input: &mut File, size: u64, budget: &Budget) -> Result<Option<Executable
             encoding,
         },
         pe: None,
+        extent: end,
         upx_section: None,
         upx_pe: None,
     }))
+}
+
+impl Engine<'_> {
+    pub(crate) fn carve_executable(
+        &mut self,
+        id: usize,
+        file: &mut File,
+        size: u64,
+        offset: u64,
+        elf_candidate: bool,
+    ) -> io::Result<()> {
+        if offset == 0 {
+            return Ok(());
+        }
+        let region = Span {
+            offset,
+            length: size - offset,
+        };
+        let mut finding = Finding::new(
+            id,
+            if elf_candidate {
+                "embedded-elf"
+            } else {
+                "embedded-pe"
+            },
+            offset,
+        );
+        let mut reader = range::Reader::new(file, region, &self.budget);
+        let geometry = if elf_candidate {
+            elf(&mut reader, region.length, &self.budget, true)
+        } else {
+            pe(&mut reader, region.length, b"MZ\0\0", &self.budget)
+        };
+        let geometry = geometry.and_then(|result| {
+            let image =
+                result.ok_or_else(|| invalid("inconsistent embedded executable structure"))?;
+            if let Some(pe) = image.pe.as_ref() {
+                return pe_extent(
+                    &mut reader,
+                    pe,
+                    image.extent,
+                    region.length,
+                    &mut self.budget,
+                );
+            }
+            Ok(image.extent)
+        });
+        let limit = reader.finish(&mut self.budget);
+        let result = limit
+            .map_or(geometry, |reason| Err(Problem::Limited(reason)))
+            .and_then(|length| {
+                let span = Span { offset, length };
+                finding.span = Some(span);
+                let decoded = self.decode(file, span, Codec::Stored, Some(length))?;
+                finding.output = Some(self.store_with_extension(
+                    id,
+                    decoded.output,
+                    if elf_candidate { "elf" } else { "exe" },
+                )?);
+                finding
+                    .evidence
+                    .push("embedded executable header and file-backed ranges checked");
+                Ok(())
+            });
+        if let Err(error) = result {
+            finding.failed(error)?;
+        }
+        self.report.findings.push(finding);
+        Ok(())
+    }
+}
+
+fn pe_extent(
+    reader: &mut (impl Read + Seek),
+    pe: &PeImage,
+    extent: u64,
+    available: u64,
+    budget: &mut Budget,
+) -> Result<u64, Problem> {
+    let Some(security) = pe.directory(4) else {
+        return Ok(extent);
+    };
+    let mut position = u64::from(security.address);
+    let end = position + u64::from(security.length);
+    if position < extent
+        || end > available
+        || !position.is_multiple_of(8)
+        || !end.is_multiple_of(8)
+        || security.length < 8
+    {
+        return Err(invalid(
+            "embedded PE certificate table outside image bounds",
+        ));
+    }
+    while position < end {
+        budget.charge_entry()?;
+        let mut header = [0; 8];
+        read_at(reader, position, &mut header)?;
+        let length = u64::from(le32(&header, 0));
+        if length < 8 || length.next_multiple_of(8) > end - position {
+            return Err(invalid("invalid embedded PE certificate record"));
+        }
+        position += length.next_multiple_of(8);
+    }
+    Ok(end)
 }

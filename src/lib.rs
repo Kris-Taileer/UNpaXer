@@ -853,6 +853,10 @@ impl Engine<'_> {
                     self.extract_squashfs(id, input, size, offset)?;
                     None
                 }
+                Format::Executable { elf } => {
+                    self.carve_executable(id, input, size, offset, elf)?;
+                    None
+                }
                 Format::Pdf => {
                     self.extract_pdf(id, input, size, offset)?;
                     None
@@ -1948,7 +1952,7 @@ fn cover(ranges: &mut BTreeMap<u64, u64>, span: Span) {
     ranges.insert(start, end);
 }
 
-fn read_at(input: &mut File, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
+fn read_at(input: &mut (impl Read + Seek), offset: u64, buffer: &mut [u8]) -> io::Result<()> {
     input.seek(SeekFrom::Start(offset))?;
     input.read_exact(buffer)
 }
