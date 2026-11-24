@@ -159,6 +159,7 @@ impl ExtractionJob {
 #[derive(Default)]
 struct Coverage {
     data: BTreeMap<u64, u64>,
+    demux: BTreeMap<u64, u64>,
     zip_headers: std::collections::HashSet<u64>,
     tar_headers: std::collections::HashSet<u64>,
     root_jpeg_end: Option<u64>,
@@ -193,6 +194,7 @@ struct Engine<'a> {
     budget: Budget,
     report: Report,
     by_hash: HashMap<String, usize>,
+    remuxed_media: std::collections::HashSet<usize>,
 }
 
 pub fn run(input_path: &Path, directory: &Path, limits: Limits) -> io::Result<Report> {
@@ -258,6 +260,7 @@ pub fn run_with_stego(
             pe_comparisons: Vec::new(),
         },
         by_hash: HashMap::new(),
+        remuxed_media: std::collections::HashSet::new(),
     };
     engine.analyze(0, &mut input)?;
 
@@ -778,6 +781,7 @@ impl Engine<'_> {
             let known_header = match format {
                 Format::ZipLocal => covered.zip_headers.contains(&offset),
                 Format::Tar => covered.tar_headers.contains(&offset),
+                Format::MediaContainer(_) => contains(&covered.demux, offset),
                 _ => false,
             };
             if known_header || covered.covers(job.start(), last) {
@@ -819,6 +823,10 @@ impl Engine<'_> {
                 Format::Rpm => self.extract_rpm(id, input, size, offset)?,
                 Format::Media(format) => {
                     self.extract_media_metadata(id, input, size, offset, format, covered)?;
+                    None
+                }
+                Format::MediaContainer(format) => {
+                    self.extract_media_container(id, input, size, offset, format, covered)?;
                     None
                 }
                 Format::Wave => {
@@ -1423,7 +1431,19 @@ impl Engine<'_> {
         let mut finding = Finding::new(id, kind.name(), offset);
         let image = match image::probe(input, size, offset, kind, &mut self.budget) {
             Ok(Some(image)) => image,
-            Ok(None) => return Ok(None),
+            Ok(None) => {
+                if matches!(kind, image::Kind::Bmff) {
+                    self.extract_media_container(
+                        id,
+                        input,
+                        size,
+                        offset,
+                        media::container::Format::Bmff,
+                        covered,
+                    )?;
+                }
+                return Ok(None);
+            }
             Err(error) => {
                 finding.failed(error)?;
                 self.report.findings.push(finding);

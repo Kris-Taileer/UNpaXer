@@ -1611,6 +1611,101 @@ fn new_streams_reject_truncation_and_checksum_corruption() {
 
 #[test]
 #[cfg(target_os = "linux")]
+#[ignore = "requires FFmpeg, FFprobe and Bubblewrap"]
+fn media_tracks_are_extracted_from_bounded_containers_without_reencoding() {
+    let setup = tempfile::tempdir().unwrap();
+    for (name, codec, format) in [
+        ("sample.avi", "mp3", "avi"),
+        ("sample.ogg", "libopus", "ogg"),
+        ("sample.mp4", "aac", "iso-bmff"),
+        ("sample.mka", "flac", "matroska"),
+    ] {
+        let fixture = setup.path().join(name);
+        let output = Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=duration=0.15",
+                "-c:a",
+                codec,
+            ])
+            .arg(&fixture)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let content = fs::read(&fixture).unwrap();
+        let mut carrier = b"prefix".to_vec();
+        let offset = carrier.len() as u64;
+        carrier.extend_from_slice(&content);
+        carrier.extend_from_slice(b"suffix");
+        let (work, report) = analyze(&carrier, Limits::default());
+        let container = finding(&report, format);
+        assert_eq!(
+            container.span,
+            Some(Span {
+                offset,
+                length: content.len() as u64
+            }),
+            "{name}: {:?}",
+            container.detail
+        );
+        assert_eq!(
+            container.status,
+            Status::Complete,
+            "{name}: {:?}",
+            report.findings
+        );
+        let track = finding(&report, "media-track");
+        assert_eq!(track.container_offset, Some(offset));
+        assert_eq!(report.artifacts.len(), 2, "{name}");
+        let recovered = setup.path().join("recovered.mka");
+        fs::write(&recovered, artifact(&work, &report, track.output.unwrap())).unwrap();
+        let packets = |path: &Path| {
+            let output = Command::new("ffprobe")
+                .args([
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "a:0",
+                    "-show_packets",
+                    "-show_data_hash",
+                    "sha256",
+                    "-show_entries",
+                    "packet=data_hash",
+                    "-of",
+                    "json",
+                ])
+                .arg(path)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{path:?}: {:?}", output.stderr);
+            let manifest: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            manifest["packets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|packet| packet["data_hash"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(packets(&fixture), packets(&recovered), "{name}");
+        if format == "ogg" {
+            carrier[offset as usize + 22] ^= 1;
+            let (_, report) = analyze(&carrier, Limits::default());
+            assert_eq!(finding(&report, format).status, Status::Rejected);
+            assert_eq!(report.artifacts.len(), 1);
+        }
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
 #[ignore = "requires qpdf and Bubblewrap for external attachment extraction"]
 fn pdf_attachments_are_extracted_from_an_exact_sandboxed_range() {
     let setup = tempfile::tempdir().unwrap();

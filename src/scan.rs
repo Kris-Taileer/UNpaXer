@@ -29,6 +29,7 @@ pub(crate) enum Format {
     Compound,
     Rpm,
     Media(media::Format),
+    MediaContainer(media::container::Format),
     Wave,
     Skippable,
     AndroidSparse,
@@ -52,7 +53,7 @@ pub(crate) struct Candidate {
     pub format: Format,
 }
 
-static FINDERS: LazyLock<[(Finder<'static>, Format); 29]> = LazyLock::new(|| {
+static FINDERS: LazyLock<[(Finder<'static>, Format); 32]> = LazyLock::new(|| {
     use Format::*;
     [
         (Finder::new(zip::END), ZipEnd),
@@ -74,6 +75,18 @@ static FINDERS: LazyLock<[(Finder<'static>, Format); 29]> = LazyLock::new(|| {
         (Finder::new(media::ID3), Media(media::Format::Id3)),
         (Finder::new(media::FLAC), Media(media::Format::Flac)),
         (Finder::new(media::wave::MARKER), Wave),
+        (
+            Finder::new(media::container::AVI),
+            MediaContainer(media::container::Format::Avi),
+        ),
+        (
+            Finder::new(media::container::OGG),
+            MediaContainer(media::container::Format::Ogg),
+        ),
+        (
+            Finder::new(media::container::EBML),
+            MediaContainer(media::container::Format::Matroska),
+        ),
         (Finder::new(archive::NEWC), Archive(archive::Kind::Cpio)),
         (Finder::new(archive::CPIO_CRC), Archive(archive::Kind::Cpio)),
         (Finder::new(wrp::MAGIC), Wrp),
@@ -262,6 +275,7 @@ fn search_segment(source: &[u8], start: usize, end: usize, base: u64, limit: usi
         let cpio = matches!(format, Format::Archive(archive::Kind::Cpio));
         let width = match format {
             Format::Media(format) => format.lookahead(),
+            Format::MediaContainer(media::container::Format::Ogg) => 6,
             _ if cpio => archive::CPIO_HEADER_LEN,
             _ => finder.needle().len(),
         };
@@ -289,6 +303,17 @@ fn search_segment(source: &[u8], start: usize, end: usize, base: u64, limit: usi
                         continue;
                     }
                     8
+                }
+                Format::MediaContainer(media::container::Format::Avi) => {
+                    if found < 8 || &block[found - 8..found - 4] != b"RIFF" {
+                        continue;
+                    }
+                    8
+                }
+                Format::MediaContainer(media::container::Format::Ogg)
+                    if block[found + 4] != 0 || block[found + 5] & 2 == 0 =>
+                {
+                    continue;
                 }
                 Format::Skippable => {
                     if found == 0 || block[found - 1] & 0xf0 != 0x50 {
