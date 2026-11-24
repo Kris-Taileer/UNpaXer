@@ -1610,6 +1610,58 @@ fn new_streams_reject_truncation_and_checksum_corruption() {
 }
 
 #[test]
+fn zstd_seek_table_joins_verified_frames_and_falls_back_on_bad_checksums() {
+    let mut input = b"prefix".to_vec();
+    let offset = input.len() as u64;
+    let chunks = [
+        PAYLOAD,
+        &[][..],
+        b"additional uncompressed content".as_slice(),
+    ];
+    let mut records = Vec::new();
+    let hashes = chunks.map(|data| twox_hash::XxHash64::oneshot(0, data) as u32);
+    for (index, data) in chunks.into_iter().enumerate() {
+        let frame = if index == 1 {
+            b"\x50\x2a\x4d\x18\x04\0\0\0skip".to_vec()
+        } else {
+            zstd(data)
+        };
+        records.push((frame.len() as u32, data.len() as u32));
+        input.extend(frame);
+    }
+    let index = input.len();
+    input.extend_from_slice(b"\x5e\x2a\x4d\x18");
+    input.extend_from_slice(&(records.len() as u32 * 12 + 9).to_le_bytes());
+    for ((length, size), hash) in records.into_iter().zip(hashes) {
+        input.extend(length.to_le_bytes());
+        input.extend(size.to_le_bytes());
+        input.extend(hash.to_le_bytes());
+    }
+    input.extend_from_slice(b"\x03\0\0\0\x80\xb1\xea\x92\x8f");
+    let length = input.len() as u64 - offset;
+    input.extend_from_slice(b"suffix");
+    let (work, report) = analyze(&input, Limits::default());
+    let found = finding(&report, "zstd-seekable");
+    assert_eq!(found.span, Some(Span { offset, length }));
+    assert_eq!(
+        artifact(&work, &report, found.output.unwrap()),
+        chunks.concat()
+    );
+    assert_eq!(report.artifacts.len(), 2);
+    input[index + 16] ^= 1;
+    let (work, report) = analyze(&input, Limits::default());
+    assert_eq!(finding(&report, "zstd-seekable").status, Status::Rejected);
+    assert_eq!(report.artifacts.len(), 3);
+    for (index, data) in chunks
+        .into_iter()
+        .filter(|data| !data.is_empty())
+        .enumerate()
+    {
+        assert_eq!(artifact(&work, &report, index + 1), data);
+    }
+}
+
+#[test]
 fn photoshop_carves_raw_rle_and_zip_composites_and_checks_truncation() {
     let pixels = b"abcd";
     for (large, method) in [(false, 0u16), (false, 1), (true, 1), (false, 2), (true, 3)] {

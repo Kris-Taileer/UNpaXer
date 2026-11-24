@@ -32,6 +32,7 @@ pub(crate) enum Format {
     MediaContainer(media::container::Format),
     Wave,
     Skippable,
+    ZstdIndex,
     AndroidSparse,
     Fit,
     Squashfs,
@@ -362,10 +363,12 @@ fn search_segment(source: &[u8], start: usize, end: usize, base: u64, limit: usi
             if hits.len() == limit {
                 return (hits, true, Vec::new());
             }
-            hits.push(Candidate {
-                offset,
-                format: *format,
-            });
+            let format = if matches!(format, Format::Skippable) && block[found - 1] == 0x5e {
+                Format::ZstdIndex
+            } else {
+                *format
+            };
+            hits.push(Candidate { offset, format });
         }
     }
     for finder in XZ_CHECK_FINDERS.iter() {

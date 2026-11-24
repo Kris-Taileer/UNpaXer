@@ -22,6 +22,7 @@ sha1 = "0.10"
 sha2 = "0.10"
 snap = "1.1"
 tempfile = "3"
+twox-hash = { version = "2.1", default-features = false, features = ["xxhash64"] }
 xz2 = "0.1"
 zstd = { version = "0.13", default-features = false }
 

@@ -1,4 +1,5 @@
 use std::fs::File;
+use std::hash::Hasher as _;
 use std::io::{self, BufRead, BufReader, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
@@ -88,6 +89,7 @@ pub(crate) fn decode(
         size: 0,
         hash: Sha256::new(),
         crc: Hasher::new(),
+        xxh: None,
         expected_size,
     };
 
@@ -171,6 +173,7 @@ struct Sink {
     size: u64,
     hash: Sha256,
     crc: Hasher,
+    xxh: Option<twox_hash::XxHash64>,
     expected_size: Option<u64>,
 }
 
@@ -188,6 +191,7 @@ pub(crate) fn capture(
         size: 0,
         hash: Sha256::new(),
         crc: Hasher::new(),
+        xxh: None,
         expected_size,
     };
     let mut buffer = [0; BLOCK];
@@ -226,6 +230,9 @@ impl Sink {
         self.size += data.len() as u64;
         self.hash.update(data);
         self.crc.update(data);
+        if let Some(hash) = &mut self.xxh {
+            hash.write(data);
+        }
         Ok(())
     }
 }
@@ -405,6 +412,72 @@ fn zstd_frame(
             .map(|remaining| remaining == 0)
             .map_err(|error| invalid(error.to_string()));
         (input.pos() as u64, output.pos() as u64, end)
+    })
+}
+
+pub(crate) fn decode_zstd_seekable(
+    file: &mut File,
+    table: &crate::zstd_seekable::Table,
+    directory: &Path,
+    budget: &mut Budget,
+) -> Result<Output, Problem> {
+    let unpacked: u64 = table.frames.iter().map(|frame| frame.unpacked).sum();
+    if unpacked > budget.output_left {
+        return Err(Problem::Limited("decompressed byte budget"));
+    }
+    let mut sink = Sink {
+        file: NamedTempFile::new_in(directory)?,
+        size: 0,
+        hash: Sha256::new(),
+        crc: Hasher::new(),
+        xxh: None,
+        expected_size: None,
+    };
+    file.seek(SeekFrom::Start(table.span.offset))?;
+    for frame in &table.frames {
+        budget.check_time()?;
+        budget.decoder_left = budget
+            .decoder_left
+            .checked_sub(frame.packed)
+            .ok_or(Problem::Limited("decoder input byte budget"))?;
+        let mut source = BufReader::with_capacity(BLOCK, (&mut *file).take(frame.packed));
+        let header = source.fill_buf()?;
+        let end = sink.size + frame.unpacked;
+        sink.expected_size = Some(end);
+        sink.xxh = frame.checksum.map(|_| twox_hash::XxHash64::with_seed(0));
+        if header.starts_with(b"\x28\xb5\x2f\xfd") {
+            zstd_frame(&mut source, &mut sink, budget)?;
+            if source.get_ref().limit() != 0 || !source.buffer().is_empty() {
+                return Err(invalid("Zstd frame ended before its seek-table extent"));
+            }
+        } else if header.len() >= 8
+            && le32(header, 0) & 0xffff_fff0 == 0x184d_2a50
+            && frame.packed == 8 + u64::from(le32(header, 4))
+            && frame.unpacked == 0
+        {
+            let remaining = source.get_ref().limit();
+            source
+                .into_inner()
+                .into_inner()
+                .seek(SeekFrom::Current(remaining as i64))?;
+        } else {
+            return Err(invalid("invalid indexed Zstd frame type or length"));
+        }
+        if sink.size != end {
+            return Err(invalid(
+                "Zstd decoded length differs from the seek-table entry",
+            ));
+        }
+        if let (Some(expected), Some(hash)) = (frame.checksum, sink.xxh.take())
+            && hash.finish() as u32 != expected
+        {
+            return Err(invalid("Zstd seek-table frame checksum mismatch"));
+        }
+    }
+    Ok(Output {
+        file: sink.file,
+        size: sink.size,
+        sha256: format!("{:x}", sink.hash.finalize()),
     })
 }
 

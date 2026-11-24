@@ -27,6 +27,7 @@ mod upx_pe;
 mod upx_rebuild;
 mod wrp;
 mod zip;
+mod zstd_seekable;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
@@ -151,12 +152,15 @@ impl Finding {
 struct ExtractionJob {
     candidate: scan::Candidate,
     zip: Option<zip::Header>,
+    zstd: Option<zstd_seekable::Table>,
 }
 
 impl ExtractionJob {
     fn start(&self) -> u64 {
         self.zip
-            .map_or(self.candidate.offset, |header| header.start)
+            .map(|header| header.start)
+            .or_else(|| self.zstd.as_ref().map(|table| table.span.offset))
+            .unwrap_or(self.candidate.offset)
     }
 }
 
@@ -769,12 +773,33 @@ impl Engine<'_> {
             } else {
                 None
             };
-            jobs.push(ExtractionJob { candidate, zip });
+            let zstd = if matches!(candidate.format, Format::ZstdIndex) {
+                match zstd_seekable::probe(input, size, candidate.offset, &mut self.budget) {
+                    Ok(table) => table,
+                    Err(error) => {
+                        let mut finding = Finding::new(id, "zstd-seekable", candidate.offset);
+                        finding.failed(error)?;
+                        self.report.findings.push(finding);
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+            jobs.push(ExtractionJob {
+                candidate,
+                zip,
+                zstd,
+            });
         }
         jobs.sort_by_key(|job| {
             (
                 job.start(),
-                job.candidate.format.priority(),
+                if job.zstd.is_some() {
+                    0
+                } else {
+                    job.candidate.format.priority()
+                },
                 Reverse(job.candidate.offset),
             )
         });
@@ -784,7 +809,15 @@ impl Engine<'_> {
                 break;
             }
             let scan::Candidate { offset, format } = job.candidate;
-            let last = job.zip.map_or(offset, |header| header.archive_end - 1);
+            let last = job
+                .zip
+                .map(|header| header.archive_end - 1)
+                .or_else(|| {
+                    job.zstd
+                        .as_ref()
+                        .map(|table| table.span.offset + table.span.length - 1)
+                })
+                .unwrap_or(offset);
             let known_header = match format {
                 Format::ZipLocal => covered.zip_headers.contains(&offset),
                 Format::Tar => covered.tar_headers.contains(&offset),
@@ -840,9 +873,13 @@ impl Engine<'_> {
                     self.extract_wave(id, input, size, offset, covered)?;
                     None
                 }
-                Format::Skippable => {
-                    self.note_skippable(id, input, size, offset)?;
-                    None
+                Format::Skippable | Format::ZstdIndex => {
+                    if let Some(table) = job.zstd {
+                        self.extract_zstd_seekable(id, input, table)?
+                    } else {
+                        self.note_skippable(id, input, size, offset)?;
+                        None
+                    }
                 }
                 Format::AndroidSparse => self.extract_sparse(id, input, size, offset)?,
                 Format::Fit => {
