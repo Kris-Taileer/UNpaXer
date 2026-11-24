@@ -1610,6 +1610,47 @@ fn new_streams_reject_truncation_and_checksum_corruption() {
 }
 
 #[test]
+fn photoshop_carves_raw_rle_and_zip_composites_and_checks_truncation() {
+    let pixels = b"abcd";
+    for (large, method) in [(false, 0u16), (false, 1), (true, 1), (false, 2), (true, 3)] {
+        let mut image = b"8BPS\0\x01\0\0\0\0\0\0\0\x01".to_vec();
+        if large {
+            image[5] = 2;
+        }
+        image.extend_from_slice(&1u32.to_be_bytes());
+        image.extend_from_slice(&4u32.to_be_bytes());
+        image.extend_from_slice(b"\0\x08\0\x01");
+        image.extend_from_slice(if large { &[0; 16][..] } else { &[0; 12][..] });
+        image.extend_from_slice(&method.to_be_bytes());
+        match method {
+            0 => image.extend_from_slice(pixels),
+            1 => {
+                image.extend_from_slice(if large { b"\0\0\0\x05" } else { b"\0\x05" });
+                image.push(3);
+                image.extend_from_slice(pixels);
+            }
+            _ => image.extend(zlib(pixels)),
+        }
+        let mut carrier = b"prefix".to_vec();
+        carrier.extend_from_slice(&image);
+        carrier.extend_from_slice(b"suffix");
+        let format = if large { "psb" } else { "psd" };
+        let (work, report) = analyze(&carrier, Limits::default());
+        let found = finding(&report, format);
+        assert_eq!(
+            found.span,
+            Some(Span {
+                offset: 6,
+                length: image.len() as u64
+            })
+        );
+        assert_eq!(artifact(&work, &report, found.output.unwrap()), image);
+        let (_, report) = analyze(&image[..image.len() - 1], Limits::default());
+        assert_eq!(finding(&report, "psd").status, Status::Rejected);
+    }
+}
+
+#[test]
 #[ignore = "requires OpenJPEG to generate independent JP2 and J2K fixtures"]
 fn jpeg2000_carves_boxed_and_multitile_codestreams() {
     let setup = tempfile::tempdir().unwrap();

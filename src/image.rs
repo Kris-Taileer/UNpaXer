@@ -1,6 +1,7 @@
 mod bmff;
 mod jpeg2000;
 pub(crate) mod metadata;
+mod photoshop;
 mod tiff;
 
 use std::fs::File;
@@ -19,6 +20,8 @@ pub(crate) enum Kind {
     Dng,
     Jp2,
     J2k,
+    Psd,
+    Psb,
     Ico,
     Avif,
     Heif,
@@ -46,6 +49,7 @@ pub(crate) const SIGNATURES: &[Signature] = &[
     Signature::new(Kind::BigTiff, b"MM\0+\0\x08\0\0", 0, 8),
     Signature::new(Kind::Jp2, jpeg2000::JP2, 0, 12),
     Signature::new(Kind::J2k, jpeg2000::CODESTREAM, 0, 4),
+    Signature::new(Kind::Psd, photoshop::MAGIC, 0, 6),
     Signature::new(Kind::Ico, b"\0\0\x01\0", 0, 22),
     Signature::new(Kind::Bmff, b"ftyp", 4, 4),
     Signature::new(Kind::DamagedPng, b"\0\0\0\x0dIHDR", 8, 8),
@@ -66,6 +70,7 @@ impl Signature {
     pub(crate) fn plausible(&self, header: &[u8]) -> bool {
         match self.kind {
             Kind::Gif => matches!(&header[4..6], b"7a" | b"9a"),
+            Kind::Psd => matches!(&header[4..6], b"\0\x01" | b"\0\x02"),
             Kind::Webp => header.starts_with(b"RIFF"),
             Kind::Bmp => bmp_prefix(header),
             Kind::Ico => {
@@ -105,6 +110,8 @@ impl Kind {
             Self::Dng => "dng",
             Self::Jp2 => "jp2",
             Self::J2k => "j2k",
+            Self::Psd => "psd",
+            Self::Psb => "psb",
             Self::Ico => "ico",
             Self::Avif => "avif",
             Self::Heif => "heif",
@@ -172,6 +179,7 @@ pub(crate) fn probe(
         Kind::Tiff | Kind::BigTiff => tiff::probe(&mut source)?,
         Kind::Jp2 => (kind, jpeg2000::boxed(&mut source)?),
         Kind::J2k => (kind, jpeg2000::codestream(&mut source)?),
+        Kind::Psd => photoshop::probe(&mut source)?,
         Kind::Bmff => match bmff::probe(&mut source)? {
             Some(result) => result,
             None => return Ok(None),
