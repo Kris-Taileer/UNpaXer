@@ -2411,12 +2411,16 @@ fn squashfs_extracts_only_regular_files_from_its_declared_extent() {
 
 #[test]
 #[cfg(target_os = "linux")]
-#[ignore = "requires e2fsprogs, ntfs-3g, Sleuth Kit and Bubblewrap"]
-fn disk_partition_files_are_read_by_inode_with_verified_volume_geometry() {
+#[ignore = "requires e2fsprogs, ntfs-3g, Sleuth Kit, tar and Bubblewrap"]
+fn disk_partition_files_are_read_with_verified_volume_geometry() {
     let setup = tempfile::tempdir().unwrap();
     fs::create_dir(setup.path().join("files")).unwrap();
     let payload = setup.path().join("files/payload.txt");
     fs::write(&payload, PAYLOAD).unwrap();
+    for number in 0..8u8 {
+        fs::write(setup.path().join(format!("files/other-{number}")), [number]).unwrap();
+    }
+    fs::write(setup.path().join("files/empty"), []).unwrap();
     let command = |program, arguments: &[&str]| {
         let result = Command::new(program)
             .current_dir(setup.path())
@@ -2447,6 +2451,7 @@ fn disk_partition_files_are_read_by_inode_with_verified_volume_geometry() {
         disk.extend_from_slice(&filesystem);
         let limits = Limits {
             max_scan_bytes: 64 * 1024,
+            max_decoder_input_bytes: 4 * size as u64,
             ..Limits::default()
         };
         let (work, report) = analyze(&disk, limits);
@@ -2475,6 +2480,25 @@ fn disk_partition_files_are_read_by_inode_with_verified_volume_geometry() {
             .unwrap();
         assert_eq!(entry.container_offset, Some(offset as u64));
         assert_eq!(artifact(&work, &report, entry.output.unwrap()), PAYLOAD);
+        if kind == "ext" {
+            let files = report
+                .findings
+                .iter()
+                .filter(|finding| finding.format == "filesystem-entry")
+                .collect::<Vec<_>>();
+            assert_eq!(files.len(), 10);
+            for item in files {
+                assert_eq!(item.container_offset, Some(offset as u64));
+                let path = setup
+                    .path()
+                    .join("files")
+                    .join(item.name.as_deref().unwrap());
+                assert_eq!(
+                    artifact(&work, &report, item.output.unwrap()),
+                    fs::read(path).unwrap()
+                );
+            }
+        }
         let (_, report) = analyze(&filesystem[..4096], limits);
         assert_eq!(finding(&report, kind).status, Status::Rejected);
     }

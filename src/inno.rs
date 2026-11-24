@@ -1,7 +1,7 @@
 use std::fs::File;
 use std::io;
 
-use crate::{Engine, Finding, Problem, Span, Status, archive, invalid, le32, read_at, sandbox};
+use crate::{Engine, Finding, NativeSelection, Problem, Span, invalid, le32, read_at, sandbox};
 
 const LOADER_MAGICS: [&[u8; 12]; 2] = [b"rDlPtS\xcd\xe6\xd7{\x0b*", b"nS5W7dT\x83\xaa\x1b\x0fj"];
 
@@ -57,7 +57,7 @@ impl Engine<'_> {
             let source = sandbox::Input::stage(input, span, self.directory, &mut self.budget)?;
             sandbox::inno(&source, self.directory, &mut self.budget)
         })();
-        let mut bundle = match bundle {
+        let bundle = match bundle {
             Ok(bundle) => bundle,
             Err(error) => {
                 finding.failed(error)?;
@@ -65,37 +65,10 @@ impl Engine<'_> {
                 return Ok(true);
             }
         };
-        if bundle.warned {
-            finding.status = Status::Partial;
-            finding.detail = Some("sandboxed Inno Setup decoder emitted diagnostics".into());
-        }
         finding.evidence.push(
             "Inno Setup decoder checked payload checksums before streaming the extracted files",
         );
-        let index = self.report.findings.len();
-        self.report.findings.push(finding);
-        let span = Span {
-            offset: 0,
-            length: bundle.length,
-        };
-        let mut archive = archive::ArchiveInput::new(bundle.file_mut(), span, &self.budget);
-        let result = archive
-            .reader(archive::Kind::Tar)
-            .and_then(|mut reader| self.read_native_entries(id, "inno-entry", 0, &mut reader));
-        self.budget.decoder_left = archive.remaining();
-        match result {
-            Ok(true) => (),
-            Ok(false) => self.report.findings[index].status = Status::Partial,
-            Err(error) => {
-                let produced = self.report.findings[index + 1..]
-                    .iter()
-                    .any(|finding| finding.output.is_some());
-                self.report.findings[index].failed(error)?;
-                if produced {
-                    self.report.findings[index].status = Status::Partial;
-                }
-            }
-        }
+        self.read_sandboxed_bundle(id, finding, "inno-entry", bundle, NativeSelection::Files)?;
         Ok(true)
     }
 }

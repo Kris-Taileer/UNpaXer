@@ -104,10 +104,26 @@ pub(crate) fn inno(
     run_inner(input, Invocation::Inno, u64::MAX, directory, budget)
 }
 
+pub(crate) fn recover_filesystem(
+    input: &Input,
+    filesystem: &str,
+    directory: &Path,
+    budget: &mut Budget,
+) -> Result<ResultFile, Problem> {
+    run_inner(
+        input,
+        Invocation::Filesystem(filesystem),
+        u64::MAX,
+        directory,
+        budget,
+    )
+}
+
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 enum Invocation<'a> {
     Command(&'a str, &'a [&'a str]),
     Inno,
+    Filesystem(&'a str),
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -156,6 +172,7 @@ fn run_inner(
     let tool = match invocation {
         Invocation::Command(tool, _) => tool,
         Invocation::Inno => "innoextract",
+        Invocation::Filesystem(_) => "tsk_recover",
     };
     let decoder = resolve(tool)?;
     let bwrap = resolve("bwrap")?;
@@ -211,7 +228,7 @@ fn run_inner(
         .args(["/program", "--ro-bind"])
         .arg(input.file.path())
         .arg("/input");
-    if matches!(invocation, Invocation::Inno) {
+    if !matches!(invocation, Invocation::Command(_, _)) {
         command
             .arg("--ro-bind")
             .arg(resolve("tar")?)
@@ -228,6 +245,13 @@ fn run_inner(
             command.args([
                 "/bin/sh", "-eu", "-c",
                 "/program --extract --test --silent --no-extract-unknown --output-dir /payload -- /input >/dev/null\nexec /tar --format=pax -cf - -C /payload .",
+            ]);
+        }
+        Invocation::Filesystem(name) => {
+            command.args([
+                "/bin/sh", "-eu", "-c",
+                "/program -a -i raw -f \"$1\" /input /payload >/dev/null\nexec /tar --format=pax -cf - -C /payload .",
+                "tsk_recover", name,
             ]);
         }
     }

@@ -159,6 +159,12 @@ struct ExtractionJob {
     zstd: Option<zstd_seekable::Table>,
 }
 
+enum NativeSelection<'a> {
+    All,
+    Files,
+    Listed(&'a mut BTreeMap<String, u64>),
+}
+
 impl ExtractionJob {
     fn start(&self) -> u64 {
         self.zip
@@ -1249,7 +1255,13 @@ impl Engine<'_> {
         self.report.findings.push(finding);
         let mut source = archive::ArchiveInput::new(input, span, &self.budget);
         let result = source.reader(kind).and_then(|mut reader| {
-            self.read_native_entries(id, kind.entry_name(), span.offset, &mut reader)
+            self.read_native_entries(
+                id,
+                kind.entry_name(),
+                span.offset,
+                &mut reader,
+                NativeSelection::All,
+            )
         });
         self.budget.decoder_left = source.remaining();
         match result {
@@ -1278,20 +1290,40 @@ impl Engine<'_> {
         format: &'static str,
         offset: u64,
         reader: &mut archive::Reader<'_, '_>,
+        mut selection: NativeSelection<'_>,
     ) -> Result<bool, Problem> {
         let mut complete = true;
         loop {
             self.budget.check_time()?;
             let Some(entry) = reader.next()? else {
+                if let NativeSelection::Listed(remaining) = &selection {
+                    complete &= remaining.is_empty();
+                }
                 return Ok(complete);
             };
             self.budget.charge_entry()?;
+            let regular_only = !matches!(selection, NativeSelection::All);
+            if regular_only && !entry.regular {
+                continue;
+            }
             let mut finding = Finding::new(id, format, offset);
             finding.container_offset = Some(offset);
-            finding.name = entry.name;
+            finding.name = entry.name.map(|name| {
+                if regular_only && let Some(path) = name.strip_prefix("./") {
+                    return path.to_owned();
+                }
+                name
+            });
             finding.link_target = entry.link_target;
             finding.detail = entry.warning;
-            let result = if entry.encrypted {
+            let result = if let NativeSelection::Listed(expected) = &mut selection
+                && (entry.size.is_none()
+                    || finding.name.as_ref().and_then(|name| expected.remove(name)) != entry.size)
+            {
+                Err(invalid(
+                    "decoded file name or size disagrees with the filesystem listing",
+                ))
+            } else if entry.encrypted {
                 Err(Problem::Unsupported("encrypted archive entry".into()))
             } else if entry.regular {
                 (|| {
@@ -1319,6 +1351,46 @@ impl Engine<'_> {
             }
             self.report.findings.push(finding);
         }
+    }
+
+    fn read_sandboxed_bundle(
+        &mut self,
+        id: usize,
+        mut parent: Finding,
+        entry_format: &'static str,
+        mut bundle: sandbox::ResultFile,
+        selection: NativeSelection<'_>,
+    ) -> io::Result<()> {
+        if bundle.warned {
+            parent.status = Status::Partial;
+            parent.detail = Some("sandboxed decoder emitted diagnostics".into());
+        }
+        let offset = parent.span.expect("verified bundled input range").offset;
+        let index = self.report.findings.len();
+        self.report.findings.push(parent);
+        let span = Span {
+            offset: 0,
+            length: bundle.length,
+        };
+        let mut archive = archive::ArchiveInput::new(bundle.file_mut(), span, &self.budget);
+        let result = archive.reader(archive::Kind::Tar).and_then(|mut reader| {
+            self.read_native_entries(id, entry_format, offset, &mut reader, selection)
+        });
+        self.budget.decoder_left = archive.remaining();
+        match result {
+            Ok(true) => (),
+            Ok(false) => self.report.findings[index].status = Status::Partial,
+            Err(error) => {
+                let produced = self.report.findings[index + 1..]
+                    .iter()
+                    .any(|finding| finding.output.is_some());
+                self.report.findings[index].failed(error)?;
+                if produced {
+                    self.report.findings[index].status = Status::Partial;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn note_skippable(

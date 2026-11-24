@@ -1,7 +1,10 @@
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io;
 
-use crate::{Engine, Finding, Problem, Span, Status, invalid, le32, read_at, sandbox};
+use crate::{
+    Engine, Finding, NativeSelection, Problem, Span, Status, invalid, le32, read_at, sandbox,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -56,9 +59,9 @@ impl Engine<'_> {
                 self.directory,
                 &mut self.budget,
             )?;
-            Ok((image, result.bytes()?))
+            Ok((image, result.warned, result.bytes()?))
         })();
-        let (image, manifest) = match result {
+        let (image, warned, manifest) = match result {
             Ok(result) => result,
             Err(error) => {
                 volume.failed(error)?;
@@ -66,19 +69,72 @@ impl Engine<'_> {
                 return Ok(());
             }
         };
-        let parent = self.report.findings.len();
-        self.report.findings.push(volume);
-        for line in manifest
+        if warned {
+            volume.status = Status::Partial;
+            volume.detail = Some("filesystem listing emitted diagnostics".into());
+        }
+        let entries: Vec<_> = manifest
             .split(|&byte| byte == b'\n')
             .filter(|line| !line.is_empty())
+            .filter_map(|line| parse_entry(kind, line).transpose())
+            .take(self.budget.entries_left.saturating_add(1))
+            .collect();
+        if kind != Kind::Ntfs
+            && entries.len() >= 8
+            && entries.len() <= self.budget.entries_left / 2
+            && let Some(mut expected) = batch_entries(&entries, self.budget.output_left)
+            && let Ok(bundle) =
+                sandbox::recover_filesystem(&image, kind.name(), self.directory, &mut self.budget)
         {
+            volume
+                .evidence
+                .push("allocated files recovered in one filesystem traversal");
+            let parent = self.report.findings.len();
+            self.read_sandboxed_bundle(
+                id,
+                volume,
+                "filesystem-entry",
+                bundle,
+                NativeSelection::Listed(&mut expected),
+            )?;
+            if !expected.is_empty() && self.report.findings[parent].detail.is_none() {
+                self.report.findings[parent].detail = Some(format!(
+                    "{} listed files missing from the recovered file stream",
+                    expected.len()
+                ));
+            }
+            for item in entries.into_iter().flatten().filter(|item| item.size == 0) {
+                let mut child = Finding::new(id, "filesystem-entry", region.offset);
+                child.container_offset = Some(region.offset);
+                child.name = Some(item.name.into_owned());
+                match self
+                    .budget
+                    .charge_entry()
+                    .and_then(|()| self.store_bytes(id, &[]))
+                {
+                    Ok(output) => {
+                        child.output = Some(output);
+                        child
+                            .evidence
+                            .push("allocated zero-length file confirmed by the filesystem listing");
+                    }
+                    Err(error) => {
+                        child.failed(error)?;
+                        self.report.findings[parent].status = Status::Partial;
+                    }
+                }
+                self.report.findings.push(child);
+            }
+            return Ok(());
+        }
+        let parent = self.report.findings.len();
+        self.report.findings.push(volume);
+        for entry in entries {
             let mut child = Finding::new(id, "filesystem-entry", region.offset);
             child.container_offset = Some(region.offset);
             let result = (|| {
                 self.budget.charge_entry()?;
-                let Some(entry) = parse_entry(kind, line)? else {
-                    return Ok(false);
-                };
+                let entry = entry?;
                 child.name = Some(entry.name.into_owned());
                 let result = sandbox::run(
                     &image,
@@ -97,11 +153,10 @@ impl Engine<'_> {
                 child
                     .evidence
                     .push("allocated regular file read by inode and size checked");
-                Ok(true)
+                Ok(())
             })();
             match result {
-                Ok(false) => continue,
-                Ok(true) => self.report.findings.push(child),
+                Ok(()) => self.report.findings.push(child),
                 Err(error) => {
                     let stop = matches!(error, Problem::Limited(_) | Problem::Unsupported(_));
                     child.failed(error)?;
@@ -121,6 +176,37 @@ struct Entry<'a> {
     name: std::borrow::Cow<'a, str>,
     inode: &'a str,
     size: u64,
+}
+
+fn batch_entries(
+    entries: &[Result<Entry<'_>, Problem>],
+    output_left: u64,
+) -> Option<BTreeMap<String, u64>> {
+    let mut expected = BTreeMap::new();
+    let mut total = 0u64;
+    for entry in entries {
+        let entry = entry.as_ref().ok()?;
+        if entry.name.chars().any(char::is_control)
+            || entry
+                .name
+                .split('/')
+                .any(|part| matches!(part, "" | "." | ".."))
+        {
+            return None;
+        }
+        if entry.size == 0 {
+            continue;
+        }
+        if expected
+            .insert(entry.name.to_string(), entry.size)
+            .is_some()
+        {
+            return None;
+        }
+        total = total.checked_add(entry.size)?;
+    }
+    let overhead = 64 * 1024 + 4096 * entries.len() as u64;
+    (total < (output_left.saturating_sub(overhead) / 3).min(128 * 1024 * 1024)).then_some(expected)
 }
 
 fn parse_entry(kind: Kind, line: &[u8]) -> Result<Option<Entry<'_>>, Problem> {

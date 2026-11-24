@@ -24,7 +24,7 @@ Use a new output directory. Extracted files are numbered. The accompanying `repo
 - MIME and PDF attachments. ISO 9660, MBR/GPT with GPT backup recovery, FAT12/16/32, ext, NTFS, exFAT, SquashFS 4, Android sparse images, and FIT firmware components.
 - Embedded PE, ELF and Mach-O files, PE resources, universal Mach-O slices, and native recovery for supported UPX-packed PE files.
 
-Optional Linux decoders run with `bwrap` and `prlimit` and use `upx`, `ffmpeg` and `ffprobe`, `qpdf`, `7z`, `innoextract` and `tar`, or Sleuth Kit (`fls` and `icat`), depending on the format. Limits and unsupported variants appear in the report.
+Optional Linux decoders run with `bwrap` and `prlimit` and use `upx`, `ffmpeg` and `ffprobe`, `qpdf`, `7z`, `innoextract` and `tar`, or Sleuth Kit (`fls`, `icat`, and `tsk_recover`), depending on the format. Limits and unsupported variants appear in the report.
 
 Use `--stego` to look for hidden payloads in PNG and BMP pixels and JPEG coefficients. Use `--native-only` for in-process decoding, `--json` to print the report, and `--help` for limits and options.
 
