@@ -7,8 +7,8 @@ use memchr::memmem::Finder;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    Budget, Codec, archive, codec::XZ_MAGIC, compound, fit, hexdump, image, macho, media, pdf,
-    read_at, rpm, seven_cli, sparse, squashfs, tar, wrp, zip,
+    Budget, Codec, archive, codec::XZ_MAGIC, compound, fit, hexdump, image, macho, media, mime,
+    pdf, read_at, rpm, seven_cli, sparse, squashfs, tar, wrp, zip,
 };
 
 pub(crate) const GZIP: &[u8; 3] = b"\x1f\x8b\x08";
@@ -39,6 +39,7 @@ pub(crate) enum Format {
     Executable { elf: bool },
     Macho { universal: bool },
     Pdf,
+    Mime,
     Image(image::Kind),
 }
 
@@ -58,7 +59,7 @@ pub(crate) struct Candidate {
     pub format: Format,
 }
 
-static FINDERS: LazyLock<[(Finder<'static>, Format); 46]> = LazyLock::new(|| {
+static FINDERS: LazyLock<[(Finder<'static>, Format); 47]> = LazyLock::new(|| {
     use Format::*;
     [
         (Finder::new(zip::END), ZipEnd),
@@ -76,6 +77,7 @@ static FINDERS: LazyLock<[(Finder<'static>, Format); 46]> = LazyLock::new(|| {
         (Finder::new(compound::MAGIC), Compound),
         (Finder::new(rpm::MAGIC), Rpm),
         (Finder::new(pdf::MAGIC), Pdf),
+        (Finder::new(mime::MAGIC), Mime),
         (Finder::new(sparse::MAGIC), AndroidSparse),
         (Finder::new(fit::MAGIC), Fit),
         (

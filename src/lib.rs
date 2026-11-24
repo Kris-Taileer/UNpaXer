@@ -11,6 +11,7 @@ mod image;
 mod jpeg;
 mod macho;
 mod media;
+mod mime;
 mod nrv;
 mod pdf;
 mod pe_resource;
@@ -170,6 +171,7 @@ impl ExtractionJob {
 struct Coverage {
     data: BTreeMap<u64, u64>,
     demux: BTreeMap<u64, u64>,
+    mime: BTreeMap<u64, u64>,
     macho: BTreeMap<u64, u64>,
     zip_headers: std::collections::HashSet<u64>,
     tar_headers: std::collections::HashSet<u64>,
@@ -346,6 +348,13 @@ impl Engine<'_> {
         let mut covered = Coverage::default();
         if !is_executable {
             self.describe_partitions(id, input, size)?;
+            if prefix[0].is_ascii_alphanumeric()
+                && !prefix.contains(&0)
+                && mime::plausible_root(input, size)?
+                && let Some(span) = self.extract_mime(id, input, size, 0)?
+            {
+                cover(&mut covered.mime, span);
+            }
         }
         self.extract_candidates(id, input, size, candidates.hits, &mut covered)?;
         let covered = &mut covered.data;
@@ -825,6 +834,7 @@ impl Engine<'_> {
                 Format::ZipLocal => covered.zip_headers.contains(&offset),
                 Format::Tar => covered.tar_headers.contains(&offset),
                 Format::MediaContainer(_) => contains(&covered.demux, offset),
+                Format::Mime => contains(&covered.mime, offset),
                 Format::Macho { universal: false } => contains(&covered.macho, offset),
                 _ => false,
             };
@@ -913,6 +923,12 @@ impl Engine<'_> {
                 }
                 Format::Pdf => {
                     self.extract_pdf(id, input, size, offset)?;
+                    None
+                }
+                Format::Mime => {
+                    if let Some(span) = self.extract_mime(id, input, size, offset)? {
+                        cover(&mut covered.mime, span);
+                    }
                     None
                 }
                 Format::Image(kind) => {

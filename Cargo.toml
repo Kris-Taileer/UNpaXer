@@ -14,6 +14,7 @@ fatfs = { version = "0.3.6", default-features = false, features = ["std", "alloc
 flate2 = "1"
 lz4_flex = "0.14"
 lzo = "0.1.4"
+mail-parser = "1.0.2"
 memchr = "2"
 png = "0.18"
 roxmltree = "0.21"

@@ -1610,6 +1610,78 @@ fn new_streams_reject_truncation_and_checksum_corruption() {
 }
 
 #[test]
+fn mime_parts_preserve_encoded_spans_and_decoded_bytes() {
+    let first = b"Ynl0ZXMKAEE=";
+    let second = b"test=00=FF=0A";
+    let mut message = b"Subject: test\r\nMIME-Version: 1.0\r\nContent-Type: multipart/related;\r\n boundary=\"boundary\"\r\n\r\n--boundary\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename*=UTF-8''hello%20world.bin\r\nContent-Transfer-Encoding: base64\r\n\r\n".to_vec();
+    let first_offset = message.len();
+    message.extend_from_slice(first);
+    message.extend_from_slice(b"\r\n--boundary\r\nContent-Type: application/octet-stream\r\nContent-Location: sample.dat\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n");
+    let second_offset = message.len();
+    message.extend_from_slice(second);
+    message.extend_from_slice(b"\r\n--boundary--\r\n");
+    let end = message.len();
+    message.extend_from_slice(b"unrelated suffix");
+    let (work, report) = analyze(&message, Limits::default());
+    let parent = finding(&report, "mime");
+    assert_eq!(parent.status, Status::Complete, "{:?}", report.findings);
+    assert_eq!(
+        parent.span,
+        Some(Span {
+            offset: 0,
+            length: end as u64
+        })
+    );
+    assert_eq!(
+        report
+            .findings
+            .iter()
+            .filter(|finding| finding.format == "mime")
+            .count(),
+        1
+    );
+    let actual: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|finding| finding.format == "mime-part")
+        .collect();
+    for (item, (name, offset, encoded, expected)) in actual.into_iter().zip([
+        (
+            "hello world.bin",
+            first_offset,
+            first.as_slice(),
+            b"bytes\n\0A".as_slice(),
+        ),
+        (
+            "sample.dat",
+            second_offset,
+            second.as_slice(),
+            b"test\0\xff\n".as_slice(),
+        ),
+    ]) {
+        assert_eq!(item.name.as_deref(), Some(name));
+        assert_eq!(
+            item.span,
+            Some(Span {
+                offset: offset as u64,
+                length: encoded.len() as u64
+            })
+        );
+        assert_eq!(item.container_offset, Some(0));
+        assert_eq!(artifact(&work, &report, item.output.unwrap()), expected);
+    }
+    assert_eq!(report.artifacts.len(), 3);
+    message[first_offset] = b'?';
+    let (_, report) = analyze(&message, Limits::default());
+    assert_eq!(finding(&report, "mime").status, Status::Partial);
+    assert_eq!(finding(&report, "mime-part").status, Status::Rejected);
+    assert_eq!(report.artifacts.len(), 2);
+    let (_, report) = analyze(&message[..end - 4], Limits::default());
+    assert_eq!(finding(&report, "mime").status, Status::Rejected);
+    assert_eq!(report.artifacts.len(), 1);
+}
+
+#[test]
 #[ignore = "requires the reference lzop encoder"]
 fn lzop_checks_blocks_and_extracts_embedded_members() {
     let setup = tempfile::tempdir().unwrap();
