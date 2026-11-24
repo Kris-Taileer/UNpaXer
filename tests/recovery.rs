@@ -1611,6 +1611,51 @@ fn new_streams_reject_truncation_and_checksum_corruption() {
 
 #[test]
 #[cfg(target_os = "linux")]
+#[ignore = "requires mksquashfs, 7-Zip and Bubblewrap"]
+fn squashfs_extracts_only_regular_files_from_its_declared_extent() {
+    let setup = tempfile::tempdir().unwrap();
+    let tree = setup.path().join("tree");
+    fs::create_dir_all(tree.join("sub")).unwrap();
+    fs::write(tree.join("empty"), []).unwrap();
+    fs::write(tree.join("sub/payload"), PAYLOAD).unwrap();
+    std::os::unix::fs::symlink("sub/payload", tree.join("link")).unwrap();
+    let output = Command::new("mksquashfs")
+        .current_dir(setup.path())
+        .args(["tree", "test.sqsh", "-no-progress", "-processors", "1"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let image = fs::read(setup.path().join("test.sqsh")).unwrap();
+    let length = u64::from_le_bytes(image[40..48].try_into().unwrap());
+    let mut input = b"prefix".to_vec();
+    let offset = input.len() as u64;
+    input.extend_from_slice(&image);
+    input.extend_from_slice(b"suffix");
+    let (work, report) = analyze(&input, Limits::default());
+    let volume = finding(&report, "squashfs");
+    assert_eq!(volume.status, Status::Complete, "{:?}", report.findings);
+    assert_eq!(volume.span, Some(Span { offset, length }));
+    let files: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|finding| finding.format == "squashfs-entry")
+        .collect();
+    assert_eq!(files.len(), 2);
+    for file in files {
+        assert_eq!(file.container_offset, Some(offset));
+        let expected = match file.name.as_deref().unwrap() {
+            "sub/payload" => PAYLOAD,
+            "empty" => &[],
+            name => panic!("unexpected entry {name}"),
+        };
+        assert_eq!(artifact(&work, &report, file.output.unwrap()), expected);
+    }
+    let (_, truncated) = analyze(&image[..length as usize - 1], Limits::default());
+    assert_eq!(finding(&truncated, "squashfs").status, Status::Rejected);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
 #[ignore = "requires e2fsprogs, ntfs-3g, Sleuth Kit and Bubblewrap"]
 fn disk_partition_files_are_read_by_inode_with_verified_volume_geometry() {
     let setup = tempfile::tempdir().unwrap();

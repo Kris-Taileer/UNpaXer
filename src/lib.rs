@@ -17,6 +17,7 @@ mod rpm;
 mod sandbox;
 mod scan;
 mod sparse;
+mod squashfs;
 mod stego;
 mod tar;
 mod upx;
@@ -839,6 +840,10 @@ impl Engine<'_> {
                     None
                 }
                 Format::AndroidSparse => self.extract_sparse(id, input, size, offset)?,
+                Format::Squashfs => {
+                    self.extract_squashfs(id, input, size, offset)?;
+                    None
+                }
                 Format::Pdf => {
                     self.extract_pdf(id, input, size, offset)?;
                     None
