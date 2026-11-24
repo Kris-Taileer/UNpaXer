@@ -1610,6 +1610,88 @@ fn new_streams_reject_truncation_and_checksum_corruption() {
 }
 
 #[test]
+#[ignore = "requires OpenJPEG to generate independent JP2 and J2K fixtures"]
+fn jpeg2000_carves_boxed_and_multitile_codestreams() {
+    let setup = tempfile::tempdir().unwrap();
+    let mut pgm = b"P5\n64 64\n255\n".to_vec();
+    pgm.extend((0..4096).map(|index| (index ^ (index >> 6)) as u8));
+    fs::write(setup.path().join("image.pgm"), pgm).unwrap();
+    for (name, kind) in [("image.jp2", "jp2"), ("image.j2k", "j2k")] {
+        let command = Command::new("opj_compress")
+            .current_dir(setup.path())
+            .args(["-i", "image.pgm", "-o", name, "-n", "4", "-t", "32,32"])
+            .output()
+            .unwrap();
+        assert!(command.status.success(), "{:?}", command.stderr);
+        let image = fs::read(setup.path().join(name)).unwrap();
+        let mut input = b"prefix".to_vec();
+        input.extend_from_slice(&image);
+        input.extend_from_slice(b"suffix");
+        let (work, report) = analyze(&input, Limits::default());
+        let item = finding(&report, kind);
+        assert_eq!(item.status, Status::Complete, "{:?}", item.detail);
+        assert_eq!(
+            item.span,
+            Some(Span {
+                offset: 6,
+                length: image.len() as u64
+            })
+        );
+        assert_eq!(artifact(&work, &report, item.output.unwrap()), image);
+        let (_, report) = analyze(&image[..image.len() - 1], Limits::default());
+        assert_eq!(finding(&report, kind).status, Status::Rejected);
+    }
+}
+
+#[test]
+fn bigtiff_and_dng_use_verified_64_bit_image_ranges() {
+    for dng in [false, true] {
+        let count = if dng { 5 } else { 4 };
+        let mut image = vec![0; 140];
+        image[..8].copy_from_slice(b"II+\0\x08\0\0\0");
+        image[8..16].copy_from_slice(&16u64.to_le_bytes());
+        image[16..24].copy_from_slice(&(count as u64).to_le_bytes());
+        for (index, (tag, kind, value)) in
+            [(256, 4, 2u64), (257, 4, 2), (273, 16, 136), (279, 16, 4)]
+                .into_iter()
+                .enumerate()
+        {
+            let position = 24 + index * 20;
+            put16(&mut image, position, tag);
+            put16(&mut image, position + 2, kind);
+            image[position + 4..position + 12].copy_from_slice(&1u64.to_le_bytes());
+            image[position + 12..position + 20].copy_from_slice(&value.to_le_bytes());
+        }
+        if dng {
+            put16(&mut image, 104, 50706);
+            put16(&mut image, 106, 1);
+            image[108..116].copy_from_slice(&4u64.to_le_bytes());
+            image[116..120].copy_from_slice(&[1, 7, 1, 0]);
+        }
+        image[136..].copy_from_slice(&[0x20, 0x40, 0x60, 0x80]);
+        let mut input = b"prefix".to_vec();
+        let offset = input.len() as u64;
+        input.extend_from_slice(&image);
+        input.extend_from_slice(b"suffix");
+        let (work, report) = analyze(&input, Limits::default());
+        let format = if dng { "dng" } else { "bigtiff" };
+        let recovered = finding(&report, format);
+        assert_eq!(
+            recovered.span,
+            Some(Span {
+                offset,
+                length: image.len() as u64
+            })
+        );
+        assert_eq!(artifact(&work, &report, recovered.output.unwrap()), image);
+        let end = image.len();
+        image[76..84].copy_from_slice(&u64::MAX.to_le_bytes());
+        let (_, report) = analyze(&image[..end], Limits::default());
+        assert_eq!(finding(&report, "bigtiff").status, Status::Rejected);
+    }
+}
+
+#[test]
 fn embedded_pe_and_elf_are_carved_at_validated_file_boundaries() {
     let mut pe = pe();
     put32(&mut pe, 0x98 + 108, 5);

@@ -1,4 +1,5 @@
 mod bmff;
+mod jpeg2000;
 pub(crate) mod metadata;
 mod tiff;
 
@@ -14,6 +15,10 @@ pub(crate) enum Kind {
     Webp,
     Bmp,
     Tiff,
+    BigTiff,
+    Dng,
+    Jp2,
+    J2k,
     Ico,
     Avif,
     Heif,
@@ -37,6 +42,10 @@ pub(crate) const SIGNATURES: &[Signature] = &[
     Signature::new(Kind::Bmp, b"BM", 0, 18),
     Signature::new(Kind::Tiff, b"II*\0", 0, 4),
     Signature::new(Kind::Tiff, b"MM\0*", 0, 4),
+    Signature::new(Kind::BigTiff, b"II+\0\x08\0\0\0", 0, 8),
+    Signature::new(Kind::BigTiff, b"MM\0+\0\x08\0\0", 0, 8),
+    Signature::new(Kind::Jp2, jpeg2000::JP2, 0, 12),
+    Signature::new(Kind::J2k, jpeg2000::CODESTREAM, 0, 4),
     Signature::new(Kind::Ico, b"\0\0\x01\0", 0, 22),
     Signature::new(Kind::Bmff, b"ftyp", 4, 4),
     Signature::new(Kind::DamagedPng, b"\0\0\0\x0dIHDR", 8, 8),
@@ -92,6 +101,10 @@ impl Kind {
             Self::Webp => "webp",
             Self::Bmp => "bmp",
             Self::Tiff => "tiff",
+            Self::BigTiff => "bigtiff",
+            Self::Dng => "dng",
+            Self::Jp2 => "jp2",
+            Self::J2k => "j2k",
             Self::Ico => "ico",
             Self::Avif => "avif",
             Self::Heif => "heif",
@@ -107,6 +120,7 @@ impl Kind {
     pub(crate) fn extension(self) -> &'static str {
         match self {
             Self::Jpeg => "jpg",
+            Self::BigTiff => "tif",
             _ => self.name(),
         }
     }
@@ -155,7 +169,9 @@ pub(crate) fn probe(
         Kind::Bmp => (kind, bmp(&mut source)?),
         Kind::Webp => (kind, webp(&mut source)?),
         Kind::Ico => (kind, ico(&mut source)?),
-        Kind::Tiff => (kind, tiff::probe(&mut source)?),
+        Kind::Tiff | Kind::BigTiff => tiff::probe(&mut source)?,
+        Kind::Jp2 => (kind, jpeg2000::boxed(&mut source)?),
+        Kind::J2k => (kind, jpeg2000::codestream(&mut source)?),
         Kind::Bmff => match bmff::probe(&mut source)? {
             Some(result) => result,
             None => return Ok(None),

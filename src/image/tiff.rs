@@ -1,29 +1,52 @@
 use std::collections::HashSet;
 
-use super::{Layout, Source};
+use super::{Kind, Layout, Source};
 use crate::{Problem, invalid};
 
-pub(super) fn probe(source: &mut Source<'_>) -> Result<Layout, Problem> {
+pub(super) fn probe(source: &mut Source<'_>) -> Result<(Kind, Layout), Problem> {
     let header = source.bytes::<8>(0)?;
-    let order = match &header[..4] {
-        b"II*\0" => Order::Little,
-        b"MM\0*" => Order::Big,
-        _ => return Err(invalid("invalid TIFF signature")),
+    let order = match &header[..2] {
+        b"II" => Order::Little,
+        b"MM" => Order::Big,
+        _ => return Err(invalid("invalid TIFF byte order")),
     };
-    let first = u64::from(order.u32(&header[4..]));
+    let big = match order.u16(&header[2..]) {
+        42 => false,
+        43 if order.u16(&header[4..]) == 8 && order.u16(&header[6..]) == 0 => true,
+        _ => return Err(invalid("invalid TIFF header")),
+    };
+    let (minimum, alignment, count_width, offset_width, entry_width, value_at, first) = if big {
+        (16, 8, 8, 8, 20, 12, order.u64(&source.bytes::<8>(8)?))
+    } else {
+        (8, 2, 2, 4, 12, 8, u64::from(order.u32(&header[4..])))
+    };
+    let kind = if big { Kind::BigTiff } else { Kind::Tiff };
     let mut pending = vec![(first, true)];
     let mut seen = HashSet::new();
-    let mut length = 8;
+    let mut length = minimum;
     let mut dimensions = None;
+    let mut dng = false;
     while let Some((offset, image_directory)) = pending.pop() {
-        if offset < 8 || offset % 2 != 0 || !seen.insert(offset) {
+        if offset < minimum || offset % alignment != 0 || !seen.insert(offset) {
             return Err(invalid("invalid, cyclic or repeated TIFF directory offset"));
         }
         source.budget.charge_entry()?;
-        let count = u64::from(order.u16(&source.bytes::<2>(offset)?));
-        let next_pos = source.end(offset + 2, count * 12)?;
-        length = length.max(source.end(next_pos, 4)?);
-        let next = u64::from(order.u32(&source.bytes::<4>(next_pos)?));
+        let count = if big {
+            order.u64(&source.bytes::<8>(offset)?)
+        } else {
+            u64::from(order.u16(&source.bytes::<2>(offset)?))
+        };
+        if count > source.budget.entries_left as u64 {
+            return Err(Problem::Limited("TIFF directory entry count budget"));
+        }
+        let entry_start = source.end(offset, count_width)?;
+        let next_pos = source.end(entry_start, count * entry_width)?;
+        length = length.max(source.end(next_pos, offset_width)?);
+        let next = if big {
+            order.u64(&source.bytes::<8>(next_pos)?)
+        } else {
+            u64::from(order.u32(&source.bytes::<4>(next_pos)?))
+        };
         if next != 0 {
             pending.push((next, image_directory));
         }
@@ -35,25 +58,35 @@ pub(super) fn probe(source: &mut Source<'_>) -> Result<Layout, Problem> {
         let mut jpeg = [None; 2];
         for index in 0..count {
             source.budget.charge_entry()?;
-            let pos = offset + 2 + 12 * index;
-            let field = source.bytes::<12>(pos)?;
+            let pos = entry_start + entry_width * index;
+            let mut field = [0; 20];
+            source.read(pos, &mut field[..entry_width as usize])?;
             let tag = order.u16(&field[..2]);
             let kind = order.u16(&field[2..4]);
-            let values = u64::from(order.u32(&field[4..8]));
+            let values = if big {
+                order.u64(&field[4..])
+            } else {
+                u64::from(order.u32(&field[4..]))
+            };
             let unit = match kind {
                 1 | 2 | 6 | 7 => 1,
                 3 | 8 => 2,
                 4 | 9 | 11 | 13 => 4,
                 5 | 10 | 12 => 8,
+                16..=18 if big => 8,
                 _ => return Err(Problem::Unsupported(format!("TIFF field type {kind}"))),
             };
-            let bytes = values * unit;
-            let data = if bytes <= 4 {
-                pos + 8
+            let bytes = values
+                .checked_mul(unit)
+                .ok_or_else(|| invalid("TIFF field byte count overflow"))?;
+            let data = if bytes <= offset_width {
+                pos + value_at as u64
+            } else if big {
+                order.u64(&field[value_at..])
             } else {
-                u64::from(order.u32(&field[8..]))
+                u64::from(order.u32(&field[value_at..]))
             };
-            if bytes > 4 && data < 8 {
+            if bytes > offset_width && data < minimum {
                 return Err(invalid("invalid TIFF field value offset"));
             }
             length = length.max(source.end(data, bytes)?);
@@ -70,6 +103,9 @@ pub(super) fn probe(source: &mut Source<'_>) -> Result<Layout, Problem> {
                 324 => tiles[0] = Some(value),
                 325 => tiles[1] = Some(value),
                 513 => jpeg[0] = Some(value),
+                50706 if offset == first && kind == 1 && values == 4 => {
+                    dng = field[value_at] == 1;
+                }
                 514 => jpeg[1] = Some(value),
                 330 | 34665 | 34853 | 40965 => {
                     if value.count > source.budget.entries_left as u64 {
@@ -77,7 +113,7 @@ pub(super) fn probe(source: &mut Source<'_>) -> Result<Layout, Problem> {
                     }
                     source.budget.entries_left -= value.count as usize;
                     for index in 0..value.count {
-                        let referenced = u64::from(value.number(source, order, index)?);
+                        let referenced = value.number(source, order, index)?;
                         if referenced != 0 {
                             pending.push((referenced, tag == 330));
                         }
@@ -103,12 +139,12 @@ pub(super) fn probe(source: &mut Source<'_>) -> Result<Layout, Problem> {
             }
             source.budget.entries_left -= offsets.count as usize;
             for index in 0..offsets.count {
-                let offset = u64::from(offsets.number(source, order, index)?);
-                let size = u64::from(sizes.number(source, order, index)?);
+                let offset = offsets.number(source, order, index)?;
+                let size = sizes.number(source, order, index)?;
                 if (offset, size) == (0, 0) {
                     continue;
                 }
-                if offset < 8 || size == 0 {
+                if offset < minimum || size == 0 {
                     return Err(invalid("invalid TIFF image data range"));
                 }
                 length = length.max(source.end(offset, size)?);
@@ -126,11 +162,22 @@ pub(super) fn probe(source: &mut Source<'_>) -> Result<Layout, Problem> {
             dimensions.get_or_insert((width, height));
         }
     }
-    Ok(Layout {
-        length,
-        dimensions,
-        evidence: "classic TIFF directories and referenced image and metadata ranges checked",
-    })
+    let kind = if dng { Kind::Dng } else { kind };
+    let evidence = match kind {
+        Kind::Dng => "DNG version tag and TIFF directory and data ranges checked",
+        Kind::BigTiff => {
+            "BigTIFF 64-bit directories and referenced image and metadata ranges checked"
+        }
+        _ => "classic TIFF directories and referenced image and metadata ranges checked",
+    };
+    Ok((
+        kind,
+        Layout {
+            length,
+            dimensions,
+            evidence,
+        },
+    ))
 }
 
 #[derive(Clone, Copy)]
@@ -155,6 +202,13 @@ impl Order {
             Self::Big => u32::from_be_bytes(word),
         }
     }
+    fn u64(self, buffer: &[u8]) -> u64 {
+        let word = buffer[..8].try_into().unwrap();
+        match self {
+            Self::Little => u64::from_le_bytes(word),
+            Self::Big => u64::from_be_bytes(word),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -169,15 +223,19 @@ impl Field {
         if self.count != 1 {
             return Err(invalid("invalid TIFF field value count"));
         }
-        self.number(source, order, 0)
+        u32::try_from(self.number(source, order, 0)?)
+            .map_err(|_| invalid("TIFF image dimension exceeds supported bounds"))
     }
 
-    fn number(self, source: &mut Source<'_>, order: Order, index: u64) -> Result<u32, Problem> {
+    fn number(self, source: &mut Source<'_>, order: Order, index: u64) -> Result<u64, Problem> {
         match self.kind {
-            3 => Ok(u32::from(
+            3 => Ok(u64::from(
                 order.u16(&source.bytes::<2>(self.data + index * 2)?),
             )),
-            4 | 13 => Ok(order.u32(&source.bytes::<4>(self.data + index * 4)?)),
+            4 | 13 => Ok(u64::from(
+                order.u32(&source.bytes::<4>(self.data + index * 4)?),
+            )),
+            16 | 18 => Ok(order.u64(&source.bytes::<8>(self.data + index * 8)?)),
             _ => Err(invalid("invalid TIFF offset, byte count or dimension type")),
         }
     }
