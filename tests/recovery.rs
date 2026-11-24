@@ -1610,6 +1610,55 @@ fn new_streams_reject_truncation_and_checksum_corruption() {
 }
 
 #[test]
+fn android_sparse_checks_ranges_and_expands_known_and_unknown_blocks() {
+    let mut expected = b"raw!!!!!fillfill".to_vec();
+    expected.extend([0; 8]);
+    let checksum = crc32fast::hash(&expected);
+    let mut sparse = b"\x3a\xff\x26\xed\x01\0\0\0\x1c\0\x0c\0".to_vec();
+    for field in [4, 6, 4, checksum] {
+        sparse.extend_from_slice(&field.to_le_bytes());
+    }
+    for (kind, blocks, payload) in [
+        (0xcac1u16, 2u32, b"raw!!!!!".as_slice()),
+        (0xcac2, 2, b"fill".as_slice()),
+        (0xcac3, 2, b"".as_slice()),
+        (0xcac4, 0, checksum.to_le_bytes().as_slice()),
+    ] {
+        sparse.extend_from_slice(&kind.to_le_bytes());
+        sparse.extend_from_slice(&[0; 2]);
+        sparse.extend_from_slice(&blocks.to_le_bytes());
+        sparse.extend_from_slice(&((12 + payload.len()) as u32).to_le_bytes());
+        sparse.extend_from_slice(payload);
+    }
+    let mut input = b"prefix".to_vec();
+    input.extend_from_slice(&sparse);
+    input.extend_from_slice(b"suffix");
+    let (work, report) = analyze(&input, Limits::default());
+    let finding = finding(&report, "android-sparse");
+    assert_eq!(
+        finding.span,
+        Some(Span {
+            offset: 6,
+            length: sparse.len() as u64
+        })
+    );
+    assert_eq!(artifact(&work, &report, finding.output.unwrap()), expected);
+    assert!(
+        finding
+            .evidence
+            .contains(&"declared don't-care blocks expanded as zeroes")
+    );
+    let last = sparse.len() - 1;
+    sparse[last] ^= 1;
+    let (_, report) = analyze(&sparse, Limits::default());
+    assert_eq!(report.artifacts.len(), 1);
+    assert_eq!(
+        self::finding(&report, "android-sparse").status,
+        Status::Rejected
+    );
+}
+
+#[test]
 fn restores_missing_gzip_magic_without_claiming_bytes_outside_the_input() {
     let mut encoder = GzBuilder::new()
         .filename("payload.txt")

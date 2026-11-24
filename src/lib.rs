@@ -13,6 +13,7 @@ mod range;
 mod report;
 mod rpm;
 mod scan;
+mod sparse;
 mod stego;
 mod tar;
 mod upx;
@@ -826,6 +827,7 @@ impl Engine<'_> {
                     self.note_skippable(id, input, size, offset)?;
                     None
                 }
+                Format::AndroidSparse => self.extract_sparse(id, input, size, offset)?,
                 Format::Image(kind) => {
                     self.extract_image(id, input, size, offset, kind, covered)?
                 }
