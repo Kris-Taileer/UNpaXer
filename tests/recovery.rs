@@ -1611,6 +1611,77 @@ fn new_streams_reject_truncation_and_checksum_corruption() {
 
 #[test]
 #[cfg(target_os = "linux")]
+#[ignore = "requires e2fsprogs, ntfs-3g, Sleuth Kit and Bubblewrap"]
+fn disk_partition_files_are_read_by_inode_with_verified_volume_geometry() {
+    let setup = tempfile::tempdir().unwrap();
+    fs::create_dir(setup.path().join("files")).unwrap();
+    let payload = setup.path().join("files/payload.txt");
+    fs::write(&payload, PAYLOAD).unwrap();
+    let command = |program, arguments: &[&str]| {
+        let result = Command::new(program)
+            .current_dir(setup.path())
+            .args(arguments)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{program}: {:?}", result.stderr);
+    };
+    let size = 8 * 1024 * 1024;
+    let offset = 2048;
+    for (kind, partition_type) in [("ext", 0x83), ("ntfs", 0x07)] {
+        fs::File::create(setup.path().join(kind))
+            .unwrap()
+            .set_len(size as u64)
+            .unwrap();
+        if kind == "ext" {
+            command("mkfs.ext4", &["-q", "-d", "files", "ext"]);
+        } else {
+            command("mkfs.ntfs", &["-Q", "-F", "ntfs"]);
+            command("ntfscp", &["ntfs", "files/payload.txt", "/payload.txt"]);
+        }
+        let filesystem = fs::read(setup.path().join(kind)).unwrap();
+        let mut disk = vec![0; offset];
+        disk[450] = partition_type;
+        put32(&mut disk, 454, (offset / 512) as u32);
+        put32(&mut disk, 458, (size / 512) as u32);
+        disk[510..512].copy_from_slice(b"\x55\xaa");
+        disk.extend_from_slice(&filesystem);
+        let limits = Limits {
+            max_scan_bytes: 64 * 1024,
+            ..Limits::default()
+        };
+        let (work, report) = analyze(&disk, limits);
+        let volume = finding(&report, kind);
+        assert_eq!(
+            volume.status,
+            Status::Complete,
+            "{kind}: {:?}",
+            report.findings
+        );
+        assert_eq!(volume.container_offset, Some(0));
+        assert_eq!(
+            volume.span,
+            Some(Span {
+                offset: offset as u64,
+                length: size as u64
+            })
+        );
+        let entry = report
+            .findings
+            .iter()
+            .find(|finding| {
+                finding.format == "filesystem-entry"
+                    && finding.name.as_deref() == Some("payload.txt")
+            })
+            .unwrap();
+        assert_eq!(entry.container_offset, Some(offset as u64));
+        assert_eq!(artifact(&work, &report, entry.output.unwrap()), PAYLOAD);
+        let (_, report) = analyze(&filesystem[..4096], limits);
+        assert_eq!(finding(&report, kind).status, Status::Rejected);
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
 #[ignore = "requires FFmpeg, FFprobe and Bubblewrap"]
 fn media_tracks_are_extracted_from_bounded_containers_without_reencoding() {
     let setup = tempfile::tempdir().unwrap();

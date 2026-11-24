@@ -4,6 +4,7 @@ mod compound;
 mod disk;
 mod executable;
 mod fat;
+mod filesystem;
 mod hexdump;
 mod image;
 mod jpeg;

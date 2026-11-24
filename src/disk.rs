@@ -30,7 +30,7 @@ impl Engine<'_> {
         let table = match probe(file, size, &mut self.budget) {
             Ok(Some(table)) => table,
             Ok(None) => {
-                return self.extract_fat(
+                return self.extract_filesystem(
                     id,
                     file,
                     Span {
@@ -78,7 +78,7 @@ impl Engine<'_> {
             }
             self.report.findings.push(finding);
             if !partition.extended {
-                self.extract_fat(id, file, partition.location, Some(0))?;
+                self.extract_filesystem(id, file, partition.location, Some(0))?;
             }
         }
         Ok(())
