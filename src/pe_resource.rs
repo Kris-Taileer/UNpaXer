@@ -57,7 +57,14 @@ impl Engine<'_> {
             .push("PE resource tree bounds, branch names and cycle checks passed");
         let index = self.report.findings.len();
         self.report.findings.push(parent);
+        let mut inno = false;
         for entry in entries {
+            if !inno
+                && entry.path.starts_with("10/11111/")
+                && let Ok(span) = entry.span.as_ref()
+            {
+                inno = self.extract_inno(id, input, *span, image.overlay.offset)?;
+            }
             let mut finding = Finding::new(id, "pe-resource", start);
             finding.container_offset = Some(start);
             finding.name = Some(entry.path);

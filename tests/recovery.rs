@@ -1610,6 +1610,68 @@ fn new_streams_reject_truncation_and_checksum_corruption() {
 }
 
 #[test]
+fn inno_loader_checks_the_crc_and_extent_before_external_decoding() {
+    let mut binary = pe();
+    let optional = 0x98;
+    let section = optional + 240;
+    put32(&mut binary, section + 12, 0x1000);
+    put32(&mut binary, optional + 108, 3);
+    put32(&mut binary, optional + 128, 0x1000);
+    put32(&mut binary, optional + 132, 256);
+    let resources = &mut binary[512..];
+    resources[0] = 0;
+    for (node, id, destination) in [
+        (0, 10, 0x8000_0018),
+        (24, 11111, 0x8000_0030),
+        (48, 1033, 72),
+    ] {
+        put16(resources, node + 14, 1);
+        put32(resources, node + 16, id);
+        put32(resources, node + 20, destination);
+    }
+    put32(resources, 72, 0x1080);
+    put32(resources, 76, 44);
+    let loader = &mut resources[128..172];
+    loader[..12].copy_from_slice(b"nS5W7dT\x83\xaa\x1b\x0fj");
+    put32(loader, 12, 1);
+    put32(loader, 16, 1200);
+    put32(loader, 20, 1064);
+    put32(loader, 32, 1080);
+    put32(loader, 36, 1024);
+    let crc = crc32fast::hash(&loader[..40]);
+    put32(loader, 40, crc);
+    binary.resize(1300, 0);
+    let setup = tempfile::tempdir().unwrap();
+    let input = setup.path().join("input.exe");
+    fs::write(&input, &binary).unwrap();
+    let report = unpaxer::run_with_options(
+        &input,
+        &setup.path().join("out"),
+        Limits::default(),
+        Options { native_only: true },
+    )
+    .unwrap();
+    let inno = finding(&report, "inno");
+    assert_eq!(inno.status, Status::Unsupported);
+    assert_eq!(
+        inno.span,
+        Some(Span {
+            offset: 0,
+            length: 1200
+        })
+    );
+    binary[680] ^= 1;
+    let (_, report) = analyze(&binary, Limits::default());
+    assert_eq!(finding(&report, "inno").status, Status::Rejected);
+    assert!(
+        report
+            .findings
+            .iter()
+            .all(|finding| finding.format != "inno-entry")
+    );
+}
+
+#[test]
 fn mime_parts_preserve_encoded_spans_and_decoded_bytes() {
     let first = b"Ynl0ZXMKAEE=";
     let second = b"test=00=FF=0A";

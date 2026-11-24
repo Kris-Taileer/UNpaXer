@@ -46,9 +46,14 @@ impl Input {
 pub(crate) struct ResultFile {
     file: NamedTempFile,
     pub(crate) length: u64,
+    pub(crate) warned: bool,
 }
 
 impl ResultFile {
+    pub(crate) fn file_mut(&mut self) -> &mut File {
+        self.file.as_file_mut()
+    }
+
     pub(crate) fn bytes(mut self) -> Result<Vec<u8>, Problem> {
         let mut bytes = Vec::new();
         self.file.as_file_mut().read_to_end(&mut bytes)?;
@@ -74,11 +79,41 @@ impl ResultFile {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
 pub(crate) fn run(
+    input: &Input,
+    tool: &str,
+    args: &[&str],
+    limit: u64,
+    directory: &Path,
+    budget: &mut Budget,
+) -> Result<ResultFile, Problem> {
+    run_inner(
+        input,
+        Invocation::Command(tool, args),
+        limit,
+        directory,
+        budget,
+    )
+}
+
+pub(crate) fn inno(
+    input: &Input,
+    directory: &Path,
+    budget: &mut Budget,
+) -> Result<ResultFile, Problem> {
+    run_inner(input, Invocation::Inno, u64::MAX, directory, budget)
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+enum Invocation<'a> {
+    Command(&'a str, &'a [&'a str]),
+    Inno,
+}
+
+#[cfg(not(target_os = "linux"))]
+fn run_inner(
     _input: &Input,
-    _tool: &str,
-    _args: &[&str],
+    _invocation: Invocation<'_>,
     _limit: u64,
     _directory: &Path,
     _budget: &mut Budget,
@@ -89,10 +124,9 @@ pub(crate) fn run(
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn run(
+fn run_inner(
     input: &Input,
-    tool: &str,
-    args: &[&str],
+    invocation: Invocation<'_>,
     limit: u64,
     directory: &Path,
     budget: &mut Budget,
@@ -119,6 +153,10 @@ pub(crate) fn run(
     }
 
     budget.check_time()?;
+    let tool = match invocation {
+        Invocation::Command(tool, _) => tool,
+        Invocation::Inno => "innoextract",
+    };
     let decoder = resolve(tool)?;
     let bwrap = resolve("bwrap")?;
     let prlimit = resolve("prlimit")?;
@@ -160,7 +198,7 @@ pub(crate) fn run(
     ] {
         command.args(["--ro-bind-try", lib, lib]);
     }
-    let mut child = command
+    command
         .args([
             "--ro-bind-try",
             "/bin/sh",
@@ -172,8 +210,28 @@ pub(crate) fn run(
         .arg(decoder)
         .args(["/program", "--ro-bind"])
         .arg(input.file.path())
-        .args(["/input", "--remount-ro", "/", "--", "/program"])
-        .args(args)
+        .arg("/input");
+    if matches!(invocation, Invocation::Inno) {
+        command
+            .arg("--ro-bind")
+            .arg(resolve("tar")?)
+            .args(["/tar", "--size"])
+            .arg(limit.clamp(4096, 256 * 1024 * 1024).to_string())
+            .args(["--tmpfs", "/payload"]);
+    }
+    command.args(["--remount-ro", "/", "--"]);
+    match invocation {
+        Invocation::Command(_, args) => {
+            command.arg("/program").args(args);
+        }
+        Invocation::Inno => {
+            command.args([
+                "/bin/sh", "-eu", "-c",
+                "/program --extract --test --silent --no-extract-unknown --output-dir /payload -- /input >/dev/null\nexec /tar --format=pax -cf - -C /payload .",
+            ]);
+        }
+    }
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(output.reopen()?)
         .stderr(log.reopen()?)
@@ -232,12 +290,14 @@ pub(crate) fn run(
             detail.trim()
         )));
     }
-    if log.as_file().metadata()?.len() > 64 * 1024 {
+    let diagnostics = log.as_file().metadata()?.len();
+    if diagnostics > 64 * 1024 {
         return Err(Problem::Limited("external decoder diagnostic budget"));
     }
     output.as_file_mut().seek(SeekFrom::Start(0))?;
     Ok(ResultFile {
         file: output,
         length,
+        warned: diagnostics != 0,
     })
 }

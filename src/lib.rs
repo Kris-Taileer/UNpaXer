@@ -8,6 +8,7 @@ mod filesystem;
 mod fit;
 mod hexdump;
 mod image;
+mod inno;
 mod jpeg;
 mod macho;
 mod media;
@@ -1247,9 +1248,9 @@ impl Engine<'_> {
         let container = self.report.findings.len();
         self.report.findings.push(finding);
         let mut source = archive::ArchiveInput::new(input, span, &self.budget);
-        let result = source
-            .reader(kind)
-            .and_then(|mut reader| self.read_native_entries(id, kind, span, &mut reader));
+        let result = source.reader(kind).and_then(|mut reader| {
+            self.read_native_entries(id, kind.entry_name(), span.offset, &mut reader)
+        });
         self.budget.decoder_left = source.remaining();
         match result {
             Ok(complete) => {
@@ -1274,8 +1275,8 @@ impl Engine<'_> {
     fn read_native_entries(
         &mut self,
         id: usize,
-        kind: archive::Kind,
-        span: Span,
+        format: &'static str,
+        offset: u64,
         reader: &mut archive::Reader<'_, '_>,
     ) -> Result<bool, Problem> {
         let mut complete = true;
@@ -1285,8 +1286,8 @@ impl Engine<'_> {
                 return Ok(complete);
             };
             self.budget.charge_entry()?;
-            let mut finding = Finding::new(id, kind.entry_name(), span.offset);
-            finding.container_offset = Some(span.offset);
+            let mut finding = Finding::new(id, format, offset);
+            finding.container_offset = Some(offset);
             finding.name = entry.name;
             finding.link_target = entry.link_target;
             finding.detail = entry.warning;
