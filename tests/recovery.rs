@@ -1610,6 +1610,51 @@ fn new_streams_reject_truncation_and_checksum_corruption() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+#[ignore = "requires qpdf and Bubblewrap for external attachment extraction"]
+fn pdf_attachments_are_extracted_from_an_exact_sandboxed_range() {
+    let setup = tempfile::tempdir().unwrap();
+    fs::write(setup.path().join("metadata.txt"), PAYLOAD).unwrap();
+    let output = Command::new("qpdf")
+        .current_dir(setup.path())
+        .args([
+            "--empty",
+            "--add-attachment",
+            "metadata.txt",
+            "--key=payload",
+            "--",
+            "fixture.pdf",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let pdf = fs::read(setup.path().join("fixture.pdf")).unwrap();
+    let mut carrier = b"prefix".to_vec();
+    let offset = carrier.len() as u64;
+    carrier.extend_from_slice(&pdf);
+    carrier.extend_from_slice(b"suffix");
+    let (work, report) = analyze(&carrier, Limits::default());
+    let document = finding(&report, "pdf");
+    assert_eq!(document.status, Status::Complete, "{:?}", document.detail);
+    assert_eq!(
+        document.span,
+        Some(Span {
+            offset,
+            length: pdf.len() as u64
+        })
+    );
+    let attachment = finding(&report, "pdf-attachment");
+    assert_eq!(attachment.container_offset, Some(offset));
+    assert_eq!(attachment.name.as_deref(), Some("metadata.txt"));
+    assert_eq!(
+        artifact(&work, &report, attachment.output.unwrap()),
+        PAYLOAD
+    );
+    let (_, report) = analyze(&pdf[..pdf.len() - 4], Limits::default());
+    assert_eq!(finding(&report, "pdf").status, Status::Rejected);
+}
+
+#[test]
 fn android_sparse_checks_ranges_and_expands_known_and_unknown_blocks() {
     let mut expected = b"raw!!!!!fillfill".to_vec();
     expected.extend([0; 8]);

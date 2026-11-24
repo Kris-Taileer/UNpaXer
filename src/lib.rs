@@ -9,9 +9,11 @@ mod image;
 mod jpeg;
 mod media;
 mod nrv;
+mod pdf;
 mod range;
 mod report;
 mod rpm;
+mod sandbox;
 mod scan;
 mod sparse;
 mod stego;
@@ -828,6 +830,10 @@ impl Engine<'_> {
                     None
                 }
                 Format::AndroidSparse => self.extract_sparse(id, input, size, offset)?,
+                Format::Pdf => {
+                    self.extract_pdf(id, input, size, offset)?;
+                    None
+                }
                 Format::Image(kind) => {
                     self.extract_image(id, input, size, offset, kind, covered)?
                 }
