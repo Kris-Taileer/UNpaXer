@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     Budget, Codec, archive, codec::XZ_MAGIC, compound, fit, hexdump, image, media, pdf, read_at,
-    rpm, sparse, squashfs, tar, wrp, zip,
+    rpm, seven_cli, sparse, squashfs, tar, wrp, zip,
 };
 
 pub(crate) const GZIP: &[u8; 3] = b"\x1f\x8b\x08";
@@ -35,7 +35,7 @@ pub(crate) enum Format {
     ZstdIndex,
     AndroidSparse,
     Fit,
-    Squashfs,
+    ExternalArchive(seven_cli::Format),
     Executable { elf: bool },
     Pdf,
     Image(image::Kind),
@@ -57,7 +57,7 @@ pub(crate) struct Candidate {
     pub format: Format,
 }
 
-static FINDERS: LazyLock<[(Finder<'static>, Format); 37]> = LazyLock::new(|| {
+static FINDERS: LazyLock<[(Finder<'static>, Format); 38]> = LazyLock::new(|| {
     use Format::*;
     [
         (Finder::new(zip::END), ZipEnd),
@@ -77,7 +77,14 @@ static FINDERS: LazyLock<[(Finder<'static>, Format); 37]> = LazyLock::new(|| {
         (Finder::new(pdf::MAGIC), Pdf),
         (Finder::new(sparse::MAGIC), AndroidSparse),
         (Finder::new(fit::MAGIC), Fit),
-        (Finder::new(squashfs::MAGIC), Squashfs),
+        (
+            Finder::new(squashfs::MAGIC),
+            ExternalArchive(seven_cli::Format::Squashfs),
+        ),
+        (
+            Finder::new(seven_cli::NSIS_MAGIC),
+            ExternalArchive(seven_cli::Format::Nsis),
+        ),
         (Finder::new(b"MZ"), Executable { elf: false }),
         (Finder::new(b"\x7fELF"), Executable { elf: true }),
         (Finder::new(media::ID3), Media(media::Format::Id3)),
@@ -309,6 +316,7 @@ fn search_segment(source: &[u8], start: usize, end: usize, base: u64, limit: usi
             let displacement = match format {
                 Format::Tar => tar::MAGIC_OFFSET,
                 Format::Archive(archive::Kind::Iso) => archive::ISO_MARKER_OFFSET,
+                Format::ExternalArchive(seven_cli::Format::Nsis) => 4,
                 Format::Wave => {
                     if found < 8 || !matches!(&block[found - 8..found - 4], b"RIFF" | b"RF64") {
                         continue;

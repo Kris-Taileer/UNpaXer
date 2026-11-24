@@ -18,6 +18,7 @@ mod report;
 mod rpm;
 mod sandbox;
 mod scan;
+mod seven_cli;
 mod sparse;
 mod squashfs;
 mod stego;
@@ -886,8 +887,8 @@ impl Engine<'_> {
                     self.extract_fit(id, input, size, offset)?;
                     None
                 }
-                Format::Squashfs => {
-                    self.extract_squashfs(id, input, size, offset)?;
+                Format::ExternalArchive(format) => {
+                    self.extract_seven_cli(id, input, size, offset, format)?;
                     None
                 }
                 Format::Executable { elf } => {

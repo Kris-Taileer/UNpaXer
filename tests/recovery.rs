@@ -1933,6 +1933,79 @@ fn pe_resources_preserve_names_languages_and_payload_ranges() {
 
 #[test]
 #[cfg(target_os = "linux")]
+#[ignore = "requires makensis, 7-Zip and Bubblewrap"]
+fn nsis_extracts_solid_and_non_solid_archives_from_the_embedded_header() {
+    let setup = tempfile::tempdir().unwrap();
+    fs::write(setup.path().join("payload.txt"), PAYLOAD).unwrap();
+    for (name, compressor) in [
+        ("solid", "/SOLID lzma"),
+        ("deflate", "zlib"),
+        ("bz", "bzip2"),
+    ] {
+        let script = format!(
+            r#"OutFile "{name}.exe"
+Name "UNpaXer test"
+SilentInstall silent
+SetCompressor {compressor}
+Section
+SetOutPath "$INSTDIR\test"
+File "payload.txt"
+SectionEnd
+"#
+        );
+        fs::write(setup.path().join("sample.nsi"), script).unwrap();
+        let command = Command::new("makensis")
+            .current_dir(setup.path())
+            .args(["-V2", "sample.nsi"])
+            .output()
+            .unwrap();
+        assert!(command.status.success(), "{name}: {:?}", command.stderr);
+        let sample = fs::read(setup.path().join(format!("{name}.exe"))).unwrap();
+        let marker = b"\xef\xbe\xad\xdeNullsoftInst";
+        let archive = sample
+            .windows(marker.len())
+            .position(|bytes| bytes == marker)
+            .unwrap()
+            - 4;
+        let length = u64::from(u32::from_le_bytes(
+            sample[archive + 24..archive + 28].try_into().unwrap(),
+        ));
+        let mut input = b"prefix".to_vec();
+        input.extend(&sample);
+        input.extend(b"trailer");
+        let (work, report) = analyze(&input, Limits::default());
+        let container = report
+            .findings
+            .iter()
+            .find(|finding| finding.format == "nsis" && finding.source == 0)
+            .unwrap();
+        assert_eq!(
+            container.status,
+            Status::Complete,
+            "{name}: {:?}",
+            report.findings
+        );
+        assert_eq!(
+            container.span,
+            Some(Span {
+                offset: 6 + archive as u64,
+                length
+            })
+        );
+        let entry = report
+            .findings
+            .iter()
+            .find(|finding| finding.format == "nsis-entry" && finding.source == 0)
+            .unwrap();
+        assert_eq!(entry.name.as_deref(), Some("test/payload.txt"));
+        assert_eq!(artifact(&work, &report, entry.output.unwrap()), PAYLOAD);
+        let (_, truncated) = analyze(&sample[..archive + length as usize - 1], Limits::default());
+        assert_eq!(finding(&truncated, "nsis").status, Status::Rejected);
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
 #[ignore = "requires dtc to build test trees"]
 fn fit_verifies_inline_and_external_components_at_arbitrary_offsets() {
     use sha2::{Digest, Sha256};
