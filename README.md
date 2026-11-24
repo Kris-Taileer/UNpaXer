@@ -16,13 +16,15 @@ Use a new output directory. Extracted files are numbered. The accompanying `repo
 ## What it handles
 
 - ZIP and ZIP64, including missing-directory recovery and repair of erased local fields. ZIP profiles identify APK, DOCX, XLSX, PPTX, and EPUB.
-- TAR with PAX and GNU sparse entries, AR/DEB, newc/CRC CPIO, single-volume CAB, XAR, RPM with standard CPIO payloads, and 7z/RAR4/RAR5 up to 64 MiB.
-- gzip, zlib, XZ, bzip2, Zstd, LZ4 (including legacy), lzip, framed Snappy, Unix compress, WRP1, and hex dumps. Some damaged gzip and XZ signatures can be recovered in embedded streams.
-- Embedded JPEG, PNG, GIF, WebP, BMP, TIFF, ICO, AVIF, and HEIF. Also extracts EXIF thumbnails and PNG metadata, and recovers some damaged PNG and JPEG signatures.
-- ID3 and FLAC cover art, and PCM/IEEE float samples in RIFF and RF64 WAVE.
+- TAR with PAX and GNU sparse entries, AR/DEB, newc/CRC CPIO, single-volume CAB, XAR, RPM with standard CPIO payloads, and 7z/RAR4/RAR5 up to 64 MiB. Also extracts supported NSIS and Inno Setup installers.
+- gzip, zlib, XZ, bzip2, Zstd and Zstd seekable, LZ4 and legacy LZ4, lzip, lzop, framed Snappy, Unix compress, WRP1, and hex dumps. Some damaged or missing gzip and XZ signatures can be recovered.
+- Embedded JPEG, PNG, GIF, WebP, BMP, TIFF, BigTIFF, DNG, ICO, AVIF, HEIF, JPEG 2000, boxed JPEG XL, PSD, and PSB. Also finds EXIF thumbnails and PNG metadata and recovers some damaged PNG and JPEG signatures. Bare JPEG XL is checked at the start of a layer.
+- ID3 and FLAC cover art, PCM/IEEE float WAVE samples, and supported audio, video, and subtitle tracks in AVI, Ogg, MP4, and Matroska.
 - OLE/CFB streams, including embedded MSI cabinets. Installer file tables and external MSI media require separate handling.
-- ISO 9660, raw MBR/GPT partition maps with GPT backup recovery, and FAT12/16/32 files.
-- UPX-packed executables, including native recovery for supported PE files. Optional sandboxed UPX on Linux uses `upx`, `bwrap`, and `prlimit`.
+- MIME and PDF attachments. ISO 9660, MBR/GPT with GPT backup recovery, FAT12/16/32, ext, NTFS, exFAT, SquashFS 4, Android sparse images, and FIT firmware components.
+- Embedded PE, ELF and Mach-O files, PE resources, universal Mach-O slices, and native recovery for supported UPX-packed PE files.
+
+Optional Linux decoders run with `bwrap` and `prlimit` and use `upx`, `ffmpeg` and `ffprobe`, `qpdf`, `7z`, `innoextract` and `tar`, or Sleuth Kit (`fls` and `icat`), depending on the format. Limits and unsupported variants appear in the report.
 
 Use `--stego` to look for hidden payloads in PNG and BMP pixels and JPEG coefficients. Use `--native-only` for in-process decoding, `--json` to print the report, and `--help` for limits and options.
 
