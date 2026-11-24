@@ -1610,6 +1610,58 @@ fn new_streams_reject_truncation_and_checksum_corruption() {
 }
 
 #[test]
+fn pe_resources_preserve_names_languages_and_payload_ranges() {
+    let mut binary = pe();
+    let optional = 0x98;
+    let section = optional + 240;
+    binary[section..section + 5].copy_from_slice(b".rsrc");
+    put32(&mut binary, section + 12, 0x1000);
+    put32(&mut binary, optional + 108, 3);
+    put32(&mut binary, optional + 128, 0x1000);
+    put32(&mut binary, optional + 132, 256);
+    let resources = &mut binary[512..];
+    resources[0] = 0;
+    put16(resources, 14, 1);
+    put32(resources, 16, 10);
+    put32(resources, 20, 0x8000_0018);
+    put16(resources, 36, 1);
+    put32(resources, 40, 0x8000_0058);
+    put32(resources, 44, 0x8000_0030);
+    put16(resources, 62, 1);
+    put32(resources, 64, 1033);
+    put32(resources, 68, 72);
+    put32(resources, 72, 0x1080);
+    put32(resources, 76, PAYLOAD.len() as u32);
+    put16(resources, 88, 4);
+    for (index, unit) in "Test".encode_utf16().enumerate() {
+        put16(resources, 90 + index * 2, unit);
+    }
+    resources[128..128 + PAYLOAD.len()].copy_from_slice(PAYLOAD);
+    let (work, report) = analyze(&binary, Limits::default());
+    assert_eq!(finding(&report, "pe-resources").status, Status::Complete);
+    let found = finding(&report, "pe-resource");
+    assert_eq!(found.name.as_deref(), Some("10/Test/1033"));
+    assert_eq!(found.container_offset, Some(512));
+    assert_eq!(
+        found.span,
+        Some(Span {
+            offset: 640,
+            length: PAYLOAD.len() as u64
+        })
+    );
+    assert_eq!(artifact(&work, &report, found.output.unwrap()), PAYLOAD);
+    let mut invalid = binary.clone();
+    put32(&mut invalid, 512 + 72, 0x1200);
+    let (_, report) = analyze(&invalid, Limits::default());
+    assert_eq!(finding(&report, "pe-resources").status, Status::Partial);
+    assert_eq!(finding(&report, "pe-resource").status, Status::Rejected);
+    put32(&mut binary, 512 + 20, 0x8000_0000);
+    let (_, report) = analyze(&binary, Limits::default());
+    assert_eq!(finding(&report, "pe-resources").status, Status::Rejected);
+    assert_eq!(report.artifacts.len(), 1);
+}
+
+#[test]
 #[cfg(target_os = "linux")]
 #[ignore = "requires dtc to build test trees"]
 fn fit_verifies_inline_and_external_components_at_arbitrary_offsets() {

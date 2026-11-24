@@ -12,6 +12,7 @@ mod jpeg;
 mod media;
 mod nrv;
 mod pdf;
+mod pe_resource;
 mod range;
 mod report;
 mod rpm;
@@ -327,10 +328,13 @@ impl Engine<'_> {
         if let Some(reason) = candidates.limited {
             self.note_limit(id, reason);
         }
-        if let Some(exe) = executable
+        if let Some(exe) = &executable
             && let Some(marker) = exe.upx_section.or(candidates.elf_upx_marker)
         {
             self.extract_upx(id, input, size, exe.kind, marker, exe.upx_pe)?;
+        }
+        if let Some(pe) = executable.as_ref().and_then(|exe| exe.pe.as_ref()) {
+            self.extract_pe_resources(id, input, pe)?;
         }
         let mut covered = Coverage::default();
         if !is_executable {
