@@ -9,6 +9,7 @@ mod fit;
 mod hexdump;
 mod image;
 mod jpeg;
+mod macho;
 mod media;
 mod nrv;
 mod pdf;
@@ -169,6 +170,7 @@ impl ExtractionJob {
 struct Coverage {
     data: BTreeMap<u64, u64>,
     demux: BTreeMap<u64, u64>,
+    macho: BTreeMap<u64, u64>,
     zip_headers: std::collections::HashSet<u64>,
     tar_headers: std::collections::HashSet<u64>,
     root_jpeg_end: Option<u64>,
@@ -823,6 +825,7 @@ impl Engine<'_> {
                 Format::ZipLocal => covered.zip_headers.contains(&offset),
                 Format::Tar => covered.tar_headers.contains(&offset),
                 Format::MediaContainer(_) => contains(&covered.demux, offset),
+                Format::Macho { universal: false } => contains(&covered.macho, offset),
                 _ => false,
             };
             if known_header || covered.covers(job.start(), last) {
@@ -893,6 +896,19 @@ impl Engine<'_> {
                 }
                 Format::Executable { elf } => {
                     self.carve_executable(id, input, size, offset, elf)?;
+                    None
+                }
+                Format::Macho { universal } => {
+                    self.extract_macho(
+                        id,
+                        input,
+                        Span {
+                            offset,
+                            length: size - offset,
+                        },
+                        universal,
+                        &mut covered.macho,
+                    )?;
                     None
                 }
                 Format::Pdf => {

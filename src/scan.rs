@@ -7,8 +7,8 @@ use memchr::memmem::Finder;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    Budget, Codec, archive, codec::XZ_MAGIC, compound, fit, hexdump, image, media, pdf, read_at,
-    rpm, seven_cli, sparse, squashfs, tar, wrp, zip,
+    Budget, Codec, archive, codec::XZ_MAGIC, compound, fit, hexdump, image, macho, media, pdf,
+    read_at, rpm, seven_cli, sparse, squashfs, tar, wrp, zip,
 };
 
 pub(crate) const GZIP: &[u8; 3] = b"\x1f\x8b\x08";
@@ -37,6 +37,7 @@ pub(crate) enum Format {
     Fit,
     ExternalArchive(seven_cli::Format),
     Executable { elf: bool },
+    Macho { universal: bool },
     Pdf,
     Image(image::Kind),
 }
@@ -57,7 +58,7 @@ pub(crate) struct Candidate {
     pub format: Format,
 }
 
-static FINDERS: LazyLock<[(Finder<'static>, Format); 38]> = LazyLock::new(|| {
+static FINDERS: LazyLock<[(Finder<'static>, Format); 46]> = LazyLock::new(|| {
     use Format::*;
     [
         (Finder::new(zip::END), ZipEnd),
@@ -87,6 +88,14 @@ static FINDERS: LazyLock<[(Finder<'static>, Format); 38]> = LazyLock::new(|| {
         ),
         (Finder::new(b"MZ"), Executable { elf: false }),
         (Finder::new(b"\x7fELF"), Executable { elf: true }),
+        (Finder::new(&macho::THIN[0]), Macho { universal: false }),
+        (Finder::new(&macho::THIN[1]), Macho { universal: false }),
+        (Finder::new(&macho::THIN[2]), Macho { universal: false }),
+        (Finder::new(&macho::THIN[3]), Macho { universal: false }),
+        (Finder::new(&macho::FAT[0]), Macho { universal: true }),
+        (Finder::new(&macho::FAT[1]), Macho { universal: true }),
+        (Finder::new(&macho::FAT[2]), Macho { universal: true }),
+        (Finder::new(&macho::FAT[3]), Macho { universal: true }),
         (Finder::new(media::ID3), Media(media::Format::Id3)),
         (Finder::new(media::FLAC), Media(media::Format::Flac)),
         (Finder::new(media::wave::MARKER), Wave),

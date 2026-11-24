@@ -1819,6 +1819,80 @@ fn bigtiff_and_dng_use_verified_64_bit_image_ranges() {
 }
 
 #[test]
+#[ignore = "requires Clang and llvm-lipo to produce independent Mach-O binaries"]
+fn macho_universal_extracts_exact_architecture_slices_in_order() {
+    let setup = tempfile::tempdir().unwrap();
+    fs::write(
+        setup.path().join("example.c"),
+        b"int sample(void) { return 42; }\n",
+    )
+    .unwrap();
+    let tool = |program, args: &[&str]| {
+        let command = Command::new(program)
+            .current_dir(setup.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(command.status.success(), "{program}: {:?}", command.stderr);
+    };
+    tool(
+        "clang",
+        &[
+            "--target=x86_64-apple-macos11",
+            "-c",
+            "example.c",
+            "-o",
+            "x64.o",
+        ],
+    );
+    tool(
+        "clang",
+        &[
+            "--target=arm64-apple-macos11",
+            "-c",
+            "example.c",
+            "-o",
+            "arm.o",
+        ],
+    );
+    tool(
+        "llvm-lipo",
+        &["-create", "x64.o", "arm.o", "-output", "universal.o"],
+    );
+    let data = fs::read(setup.path().join("universal.o")).unwrap();
+    let mut input = b"prefix".to_vec();
+    input.extend_from_slice(&data);
+    input.extend_from_slice(b"suffix");
+    let (work, report) = analyze(&input, Limits::default());
+    let parent = finding(&report, "macho-fat");
+    assert_eq!(parent.status, Status::Complete, "{:?}", report.findings);
+    assert_eq!(
+        parent.span,
+        Some(Span {
+            offset: 6,
+            length: data.len() as u64
+        })
+    );
+    let slices: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|finding| finding.format == "macho-slice")
+        .collect();
+    assert_eq!(slices.len(), 2);
+    assert_eq!(report.artifacts.len(), 3);
+    for (slice, file) in slices.iter().zip(["x64.o", "arm.o"]) {
+        let expected = fs::read(setup.path().join(file)).unwrap();
+        assert_eq!(slice.container_offset, Some(6));
+        assert_eq!(slice.span.unwrap().length, expected.len() as u64);
+        assert_eq!(artifact(&work, &report, slice.output.unwrap()), expected);
+    }
+    let second_offset = input[42..46].to_vec();
+    input[22..26].copy_from_slice(&second_offset);
+    let (_, report) = analyze(&input, Limits::default());
+    assert_eq!(finding(&report, "macho-fat").status, Status::Rejected);
+}
+
+#[test]
 fn embedded_pe_and_elf_are_carved_at_validated_file_boundaries() {
     let mut pe = pe();
     put32(&mut pe, 0x98 + 108, 5);
