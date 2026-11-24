@@ -411,12 +411,18 @@ fn search_segment(source: &[u8], start: usize, end: usize, base: u64, limit: usi
         }
     }
     for (finder, signature) in IMAGE_FINDERS.iter().zip(image::SIGNATURES) {
+        if signature.kind == image::Kind::JxlRaw && base != 0 {
+            continue;
+        }
         for found in finder.find_iter(block) {
             let end = found + signature.lookahead;
             if end <= carry || end > block.len() || found < signature.before {
                 continue;
             }
             let start = found - signature.before;
+            if signature.kind == image::Kind::JxlRaw && start != 0 {
+                break;
+            }
             if signature.plausible(&block[start..end]) {
                 if hits.len() == limit {
                     return (hits, true, Vec::new());

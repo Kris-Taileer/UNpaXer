@@ -1,5 +1,6 @@
 mod bmff;
 mod jpeg2000;
+mod jpegxl;
 pub(crate) mod metadata;
 mod photoshop;
 mod tiff;
@@ -20,6 +21,8 @@ pub(crate) enum Kind {
     Dng,
     Jp2,
     J2k,
+    Jxl,
+    JxlRaw,
     Psd,
     Psb,
     Ico,
@@ -49,6 +52,8 @@ pub(crate) const SIGNATURES: &[Signature] = &[
     Signature::new(Kind::BigTiff, b"MM\0+\0\x08\0\0", 0, 8),
     Signature::new(Kind::Jp2, jpeg2000::JP2, 0, 12),
     Signature::new(Kind::J2k, jpeg2000::CODESTREAM, 0, 4),
+    Signature::new(Kind::Jxl, jpegxl::CONTAINER, 0, 12),
+    Signature::new(Kind::JxlRaw, jpegxl::CODESTREAM, 0, 2),
     Signature::new(Kind::Psd, photoshop::MAGIC, 0, 6),
     Signature::new(Kind::Ico, b"\0\0\x01\0", 0, 22),
     Signature::new(Kind::Bmff, b"ftyp", 4, 4),
@@ -110,6 +115,7 @@ impl Kind {
             Self::Dng => "dng",
             Self::Jp2 => "jp2",
             Self::J2k => "j2k",
+            Self::Jxl | Self::JxlRaw => "jxl",
             Self::Psd => "psd",
             Self::Psb => "psb",
             Self::Ico => "ico",
@@ -179,6 +185,7 @@ pub(crate) fn probe(
         Kind::Tiff | Kind::BigTiff => tiff::probe(&mut source)?,
         Kind::Jp2 => (kind, jpeg2000::boxed(&mut source)?),
         Kind::J2k => (kind, jpeg2000::codestream(&mut source)?),
+        Kind::Jxl | Kind::JxlRaw => (kind, jpegxl::probe(&mut source, kind == Kind::Jxl)?),
         Kind::Psd => photoshop::probe(&mut source)?,
         Kind::Bmff => match bmff::probe(&mut source)? {
             Some(result) => result,

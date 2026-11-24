@@ -1871,6 +1871,62 @@ fn photoshop_carves_raw_rle_and_zip_composites_and_checks_truncation() {
 }
 
 #[test]
+#[ignore = "requires cjxl to build independent JPEG XL fixtures"]
+fn jpegxl_checks_raw_boxed_and_split_codestream_extents() {
+    let setup = tempfile::tempdir().unwrap();
+    let mut pgm = b"P5\n64 64\n255\n".to_vec();
+    pgm.extend((0..4096).map(|index| (index ^ (index >> 6)) as u8));
+    fs::write(setup.path().join("image.pgm"), pgm).unwrap();
+    for (name, container) in [("raw.jxl", "--container=0"), ("boxed.jxl", "--container=1")] {
+        let command = Command::new("cjxl")
+            .current_dir(setup.path())
+            .args([
+                "image.pgm",
+                name,
+                container,
+                "-d",
+                "0",
+                "-e",
+                "2",
+                "--num_threads=1",
+            ])
+            .output()
+            .unwrap();
+        assert!(command.status.success(), "{:?}", command.stderr);
+    }
+    let raw = fs::read(setup.path().join("raw.jxl")).unwrap();
+    let boxed = fs::read(setup.path().join("boxed.jxl")).unwrap();
+    assert_eq!(&raw[..2], b"\xff\x0a");
+    let mut split = boxed[..32].to_vec();
+    for (index, part) in [(0u32, &raw[..20]), (1 | 0x8000_0000, &raw[20..])] {
+        split.extend_from_slice(&(part.len() as u32 + 12).to_be_bytes());
+        split.extend_from_slice(b"jxlp");
+        split.extend_from_slice(&index.to_be_bytes());
+        split.extend_from_slice(part);
+    }
+    for (image, offset) in [(raw, 0), (boxed, 6), (split, 6)] {
+        let mut input = b"prefix"[..offset].to_vec();
+        input.extend_from_slice(&image);
+        input.extend_from_slice(b"suffix data");
+        let (work, report) = analyze(&input, Limits::default());
+        let found = finding(&report, "jxl");
+        assert_eq!(found.status, Status::Complete, "{:?}", found.detail);
+        assert_eq!(
+            found.span,
+            Some(Span {
+                offset: offset as u64,
+                length: image.len() as u64
+            })
+        );
+        if offset != 0 {
+            assert_eq!(artifact(&work, &report, found.output.unwrap()), image);
+        }
+        let (_, report) = analyze(&image[..image.len() - 1], Limits::default());
+        assert_eq!(finding(&report, "jxl").status, Status::Rejected);
+    }
+}
+
+#[test]
 #[ignore = "requires OpenJPEG to generate independent JP2 and J2K fixtures"]
 fn jpeg2000_carves_boxed_and_multitile_codestreams() {
     let setup = tempfile::tempdir().unwrap();
