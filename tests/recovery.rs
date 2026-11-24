@@ -1610,6 +1610,40 @@ fn new_streams_reject_truncation_and_checksum_corruption() {
 }
 
 #[test]
+#[ignore = "requires the reference lzop encoder"]
+fn lzop_checks_blocks_and_extracts_embedded_members() {
+    let setup = tempfile::tempdir().unwrap();
+    let original = setup.path().join("payload");
+    let payload = PAYLOAD.repeat(27_500);
+    fs::write(&original, &payload).unwrap();
+    for method in ["-1", "-9"] {
+        let encoded = Command::new("lzop")
+            .args([method, "-c"])
+            .arg(&original)
+            .output()
+            .unwrap();
+        assert!(encoded.status.success(), "{:?}", encoded.stderr);
+        let mut carrier = b"prefix".to_vec();
+        carrier.extend_from_slice(&encoded.stdout);
+        carrier.extend_from_slice(b"suffix");
+        let (work, report) = analyze(&carrier, Limits::default());
+        let found = finding(&report, "lzop");
+        assert_eq!(found.status, Status::Complete, "{:?}", found.detail);
+        assert_eq!(
+            found.span,
+            Some(Span {
+                offset: 6,
+                length: encoded.stdout.len() as u64
+            })
+        );
+        assert_eq!(artifact(&work, &report, found.output.unwrap()), payload);
+        carrier[6 + encoded.stdout.len() - 5] ^= 1;
+        let (_, report) = analyze(&carrier, Limits::default());
+        assert_eq!(finding(&report, "lzop").status, Status::Rejected);
+    }
+}
+
+#[test]
 fn zstd_seek_table_joins_verified_frames_and_falls_back_on_bad_checksums() {
     let mut input = b"prefix".to_vec();
     let offset = input.len() as u64;

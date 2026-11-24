@@ -1,3 +1,5 @@
+mod lzop;
+
 use std::fs::File;
 use std::hash::Hasher as _;
 use std::io::{self, BufRead, BufReader, Cursor, Read, Seek, SeekFrom, Write};
@@ -15,6 +17,7 @@ pub(crate) const XZ_MAGIC: &[u8; 6] = b"\xfd7zXZ\0";
 pub(crate) const LZIP_MAGIC: &[u8; 4] = b"LZIP";
 pub(crate) const SNAPPY_MAGIC: &[u8; 10] = b"\xff\x06\0\0sNaPpY";
 pub(crate) const LZ4_LEGACY_MAGIC: &[u8; 4] = b"\x02\x21\x4c\x18";
+pub(crate) use lzop::MAGIC as LZOP_MAGIC;
 const LZ4_LEGACY_BLOCK: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
@@ -30,6 +33,7 @@ pub(crate) enum Codec {
     Lz4,
     Lz4Legacy,
     Lzip,
+    Lzop,
     Snappy,
 }
 
@@ -46,6 +50,7 @@ impl Codec {
             Self::Lz4 => "lz4",
             Self::Lz4Legacy => "lz4-legacy",
             Self::Lzip => "lzip",
+            Self::Lzop => "lzop",
             Self::Snappy => "snappy",
         }
     }
@@ -126,6 +131,7 @@ pub(crate) fn decode(
         Codec::Lz4 => lz4(&mut data, &mut sink, budget),
         Codec::Lz4Legacy => lz4_legacy(&mut data, &mut sink, budget),
         Codec::Lzip => lzip(&mut data, &mut sink, budget),
+        Codec::Lzop => lzop::decode(&mut data, &mut sink, budget),
         Codec::Snappy => copy(
             &mut snap::read::FrameDecoder::new(&mut data),
             &mut sink,
