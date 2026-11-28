@@ -341,7 +341,9 @@ unsafe extern "C" {
     fn archive_entry_is_encrypted(entry: *mut RawEntry) -> c_int;
     fn archive_entry_size(entry: *mut RawEntry) -> i64;
     fn archive_entry_size_is_set(entry: *mut RawEntry) -> c_int;
+    fn archive_entry_symlink_utf8(entry: *mut RawEntry) -> *const c_char;
     fn archive_entry_symlink(entry: *mut RawEntry) -> *const c_char;
+    fn archive_entry_hardlink_utf8(entry: *mut RawEntry) -> *const c_char;
     fn archive_entry_hardlink(entry: *mut RawEntry) -> *const c_char;
 }
 
@@ -557,9 +559,16 @@ impl<'source, 'file> Reader<'source, 'file> {
             if name.is_null() {
                 name = archive_entry_pathname(entry);
             }
-            let symbolic = archive_entry_symlink(entry);
-            let hard = archive_entry_hardlink(entry);
-            let link = if symbolic.is_null() { hard } else { symbolic };
+            let mut link = archive_entry_symlink_utf8(entry);
+            if link.is_null() {
+                link = archive_entry_symlink(entry);
+            }
+            if link.is_null() {
+                link = archive_entry_hardlink_utf8(entry);
+            }
+            if link.is_null() {
+                link = archive_entry_hardlink(entry);
+            }
             Entry {
                 name: (!name.is_null())
                     .then(|| CStr::from_ptr(name).to_string_lossy().into_owned()),
