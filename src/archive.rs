@@ -309,7 +309,6 @@ type SeekCallback = unsafe extern "C" fn(*mut Handle, *mut c_void, i64, c_int) -
 type SkipCallback = unsafe extern "C" fn(*mut Handle, *mut c_void, i64) -> i64;
 type LifecycleCallback = unsafe extern "C" fn(*mut Handle, *mut c_void) -> c_int;
 
-#[link(name = "archive")]
 unsafe extern "C" {
     fn archive_read_new() -> *mut Handle;
     fn archive_read_free(handle: *mut Handle) -> c_int;
@@ -612,7 +611,7 @@ impl<'source, 'file> Reader<'source, 'file> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn with_utf8_locale<T>(read: impl FnOnce() -> T) -> T {
     struct Locale {
         current: libc::locale_t,
@@ -627,8 +626,12 @@ fn with_utf8_locale<T>(read: impl FnOnce() -> T) -> T {
         }
     }
 
-    let current =
-        unsafe { libc::newlocale(libc::LC_CTYPE_MASK, c"C.UTF-8".as_ptr(), ptr::null_mut()) };
+    let name = if cfg!(target_os = "macos") {
+        c"en_US.UTF-8"
+    } else {
+        c"C.UTF-8"
+    };
+    let current = unsafe { libc::newlocale(libc::LC_CTYPE_MASK, name.as_ptr(), ptr::null_mut()) };
     if current.is_null() {
         return read();
     }
@@ -641,7 +644,7 @@ fn with_utf8_locale<T>(read: impl FnOnce() -> T) -> T {
     read()
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn with_utf8_locale<T>(read: impl FnOnce() -> T) -> T {
     read()
 }
