@@ -1,6 +1,7 @@
 import argparse
 from collections import Counter
 from difflib import unified_diff
+import gzip
 import json
 from pathlib import Path
 import struct
@@ -12,13 +13,29 @@ import zlib
 from corpus import Case, corpus, sha, zip_bytes
 
 
+CASE_OPTIONS = {
+    "gzip-output-limit": ["--max-output-bytes", "1"],
+    "png-stego": ["--stego"],
+    "png-stego-hint": ["--stego"],
+}
+
+EXPECTED_FINDINGS = {
+    "7z-unicode-link": [("7z-entry", "complete", 0)],
+    "embedded-gzip": [("gzip", "complete", 65535)],
+    "gzip-output-limit": [("gzip", "limited", 0)],
+    "png-stego": [("stego-payload", "complete", 0)],
+    "png-stego-hint": [("stego-hint", "heuristic", 0)],
+    "truncated-gzip": [("gzip", "rejected", 0)],
+    "zip-missing-directory": [("zip", "partial", 0)],
+    "zlib-dictionary": [("zlib", "unsupported", 0)],
+}
+
+
 def json_text(data):
     return json.dumps(data, indent=2, sort_keys=True) + "\n"
 
 
-def png_stego():
-    payload = b"Hidden payload with known contents.\n" * 7
-    stream = zlib.compress(payload)
+def stego_png(stream):
     width = 37
     bits = [byte >> bit & 1 for byte in stream for bit in range(7, -1, -1)]
     height = (len(bits) + width) // width
@@ -31,7 +48,20 @@ def png_stego():
 
     image = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
     image += chunk(b"IDAT", zlib.compress(pixels)) + chunk(b"IEND", b"")
-    return Case("png-stego", image, (payload,), (stream,))
+    return image
+
+
+def seven_with_unicode_link():
+    payload = b"Content for a Unicode archive member.\n"
+    name = "данные.txt"
+    with TemporaryDirectory(prefix="unpaxer-archive-") as temporary:
+        workspace = Path(temporary)
+        (workspace / name).write_bytes(payload)
+        (workspace / "link").symlink_to(name)
+        subprocess.run(["7z", "a", "-bd", "-bso0", "-mtm=off", "-mtc=off", "-mta=off",
+                        "-snl", "fixture.7z", "link", name],
+                       cwd=workspace, check=True, capture_output=True, timeout=30)
+        return Case("7z-unicode-link", (workspace / "fixture.7z").read_bytes(), (payload,))
 
 
 def freeze(destination):
@@ -42,9 +72,19 @@ def freeze(destination):
     }
     if missing := required - names:
         raise ValueError(f"missing fixture generators for {sorted(missing)}")
-    payload = b"Identical bytes at distinct positions in an archive.\n"
-    entries = [("a.txt", payload), ("данные.txt", payload)]
-    cases.extend((Case("zip-duplicate-content", zip_bytes(entries), (payload,)), png_stego()))
+    repeated = b"Identical bytes at distinct positions in an archive.\n"
+    entries = [("a.txt", repeated), ("данные.txt", repeated)]
+    payload = b"Hidden payload with known contents.\n" * 7
+    stream = zlib.compress(payload)
+    dictionary = zlib.compressobj(zdict=b"known contents")
+    cases.extend((
+        Case("zip-duplicate-content", zip_bytes(entries), (repeated,)),
+        Case("png-stego", stego_png(stream), (payload,), (stream,)),
+        Case("png-stego-hint", stego_png(b"A forensic hint in the red sample bits.\n"), ()),
+        Case("gzip-output-limit", gzip.compress(payload, mtime=0), ()),
+        Case("zlib-dictionary", dictionary.compress(payload) + dictionary.flush(), ()),
+        seven_with_unicode_link(),
+    ))
     manifest = {}
     with ZipFile(destination, "w") as bundle:
         for case in sorted(cases, key=lambda case: case.name):
@@ -53,30 +93,40 @@ def freeze(destination):
                 "input_sha256": sha(case.data),
                 "expected": sorted(map(sha, case.expected)),
                 "intermediates": sorted(map(sha, case.intermediates)),
-                "options": ["--stego"] if case.name == "png-stego" else [],
+                "options": CASE_OPTIONS.get(case.name, []),
             }
         bundle.writestr(ZipInfo("manifest.json"), json_text(manifest), ZIP_DEFLATED)
     print(f"Froze {len(manifest)} cases in {destination}")
 
 
-def inspect(binary, source, target, case):
-    subprocess.run([binary, "--native-only", *case["options"], source, "-o", target],
-                   check=True, stdout=subprocess.DEVNULL, timeout=90)
+def inspect(source, target, case):
     report = json.loads((target / "report.json").read_bytes())
+    if report["options"]["native_only"] is not True:
+        raise ValueError(f"{source.name}: native-only mode was not reported")
+    files = {entry.name: entry for entry in target.iterdir() if entry.name != "report.json"}
     by_id = {}
     outputs = set()
     for artifact in report["artifacts"]:
         artifact_id = artifact["id"]
         if artifact_id == 0:
+            if artifact["path"] is not None or artifact["depth"] != 0:
+                raise ValueError(f"{source.name}: invalid source artifact")
             data = source.read_bytes()
             digest = case["input_sha256"]
         else:
-            data = (target / artifact["path"]).read_bytes()
+            path = files.pop(artifact["path"], None)
+            if path is None or not path.is_file() or path.is_symlink():
+                raise ValueError(f"{source.name}: invalid output path {artifact['path']!r}")
+            data = path.read_bytes()
             digest = artifact["sha256"]
             outputs.add(digest)
         if digest != sha(data) or artifact["size"] != len(data) or artifact_id in by_id:
             raise ValueError(f"{source.name}: invalid artifact {artifact_id}")
         by_id[artifact_id] = {"sha256": digest, "size": len(data), "depth": artifact["depth"]}
+    if 0 not in by_id:
+        raise ValueError(f"{source.name}: missing source artifact")
+    if files:
+        raise ValueError(f"{source.name}: unreported outputs {sorted(files)}")
     expected = set(case["expected"])
     if missing := expected - outputs:
         raise ValueError(f"{source.name}: missing output hashes {sorted(missing)}")
@@ -84,6 +134,7 @@ def inspect(binary, source, target, case):
         raise ValueError(f"{source.name}: unexpected output hashes {sorted(extra)}")
 
     findings = []
+    root_findings = set()
     for finding in report["findings"]:
         item = {key: finding.get(key) for key in (
             "format", "profile", "offset", "span", "container_offset", "status", "name",
@@ -94,35 +145,56 @@ def inspect(binary, source, target, case):
         item["decoder_attempts"] = [
             (attempt["decoder"], attempt["status"]) for attempt in finding.get("decoder_attempts", ())
         ]
+        if finding["source"] == 0:
+            root_findings.add((item["format"], item["status"], item["offset"]))
         findings.append(item)
 
+    if missing := set(EXPECTED_FINDINGS.get(source.name, ())) - root_findings:
+        raise ValueError(f"{source.name}: missing expected findings {sorted(missing)}")
+    if source.name == "7z-unicode-link" and not any(
+        item["format"] == "7z-entry" and item["name"] == "link" and item["link_target"] == "данные.txt"
+        and item["output"] is None and item["status"] == "complete" for item in findings
+    ):
+        raise ValueError("7z Unicode link metadata is missing or incorrect")
     if source.name == "zip-duplicate-content":
-        aliases = [item for item in findings if item["format"] == "zip-entry" and item["output"] in expected]
-        if len(aliases) != 2 or len({item["offset"] for item in aliases}) != 2:
+        aliases = [(item["name"], item["offset"], item["status"]) for item in findings
+                   if item["format"] == "zip-entry" and item["output"] in expected]
+        with ZipFile(source) as archive:
+            members = [(entry.filename, entry.header_offset, "complete") for entry in archive.infolist()]
+        if sorted(aliases) != sorted(members):
             raise ValueError("duplicate ZIP members lost their distinct offsets")
     return {"artifacts": sorted(by_id.values(), key=json_text), "findings": sorted(findings, key=json_text)}
 
 
 def check(bundle_path, binary, destination):
     results = {}
+    binary = binary.resolve()
     with ZipFile(bundle_path) as bundle, TemporaryDirectory(prefix="unpaxer-ci-") as temporary:
-        workspace = Path(temporary)
+        workspace = Path(temporary) / "Входные файлы"
+        workspace.mkdir()
         manifest = json.loads(bundle.read("manifest.json"))
         if not manifest:
             raise ValueError("empty portability corpus")
+        if missing := EXPECTED_FINDINGS.keys() - manifest.keys():
+            raise ValueError(f"missing required corpus cases {sorted(missing)}")
         for name, case in manifest.items():
             source = workspace / name
             data = bundle.read(f"inputs/{name}")
             if sha(data) != case["input_sha256"]:
                 raise ValueError(f"{name}: input hash differs from the corpus manifest")
             source.write_bytes(data)
-            results[name] = inspect(binary.resolve(), source, workspace / f"{name}.out", case)
+            target = workspace / f"{name} результат"
+            subprocess.run([binary, "--native-only", *case["options"], source, "-o", target],
+                           check=True, stdout=subprocess.DEVNULL, timeout=90)
+            results[name] = inspect(source, target, case)
     destination.write_text(json_text(results), encoding="utf-8")
     print(f"Checked {len(results)} corpus cases with {sum(len(case['findings']) for case in results.values())} findings")
 
 
 def compare(baseline, *candidates):
     expected = json.loads(baseline.read_bytes())
+    if not expected:
+        raise ValueError(f"{baseline.name}: empty portability results")
     failed = False
     for candidate in candidates:
         actual = json.loads(candidate.read_bytes())
