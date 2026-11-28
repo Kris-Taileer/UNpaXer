@@ -1,4 +1,4 @@
-use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
+use std::ffi::{CStr, c_char, c_int, c_void};
 use std::fs::File;
 use std::marker::PhantomData;
 use std::ptr::{self, NonNull};
@@ -337,7 +337,7 @@ unsafe extern "C" {
     fn archive_error_string(handle: *mut Handle) -> *const c_char;
     fn archive_entry_pathname(entry: *mut RawEntry) -> *const c_char;
     fn archive_entry_pathname_utf8(entry: *mut RawEntry) -> *const c_char;
-    fn archive_entry_filetype(entry: *mut RawEntry) -> c_uint;
+    fn unpaxer_archive_entry_is_regular(entry: *mut RawEntry) -> c_int;
     fn archive_entry_is_encrypted(entry: *mut RawEntry) -> c_int;
     fn archive_entry_size(entry: *mut RawEntry) -> i64;
     fn archive_entry_size_is_set(entry: *mut RawEntry) -> c_int;
@@ -574,7 +574,7 @@ impl<'source, 'file> Reader<'source, 'file> {
                     .then(|| CStr::from_ptr(name).to_string_lossy().into_owned()),
                 link_target: (!link.is_null())
                     .then(|| CStr::from_ptr(link).to_string_lossy().into_owned()),
-                regular: archive_entry_filetype(entry) == 0o100000 && link.is_null(),
+                regular: link.is_null() && unpaxer_archive_entry_is_regular(entry) != 0,
                 encrypted: archive_entry_is_encrypted(entry) > 0,
                 size: (archive_entry_size_is_set(entry) != 0)
                     .then(|| u64::try_from(archive_entry_size(entry)).ok())
