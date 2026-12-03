@@ -32,17 +32,16 @@ def linux(binary, libraries):
 
 def macos(binary, libraries):
     brew_lib = Path(command("brew", "--prefix").strip()) / "lib"
+    install_name_tool = Path(command("brew", "--prefix", "llvm@18").strip()) / "bin" / "llvm-install-name-tool"
     pending = [(binary, binary)]
     copied = {}
     for source, target in pending:
         dependencies = [line.strip().split(" (compatibility version", 1)[0]
                         for line in command("otool", "-L", source).splitlines()[1:] if line.strip()]
-        signature = subprocess.run(["codesign", "--remove-signature", target], capture_output=True, timeout=30)
-        if signature.returncode and b"not signed" not in signature.stderr:
-            raise ValueError(signature.stderr.decode(errors="replace"))
+        changes = []
         if target != binary:
             dependencies = dependencies[1:]
-            command("install_name_tool", "-id", f"@loader_path/{target.name}", target)
+            changes.extend(("-id", f"@loader_path/{target.name}"))
         for dependency in dependencies:
             if dependency.startswith(("/System/Library/", "/usr/lib/")):
                 continue
@@ -63,7 +62,9 @@ def macos(binary, libraries):
                 copied[name] = library
                 pending.append((library, bundled))
             prefix = "@loader_path/lib/" if target == binary else "@loader_path/"
-            command("install_name_tool", "-change", dependency, prefix + name, target)
+            changes.extend(("-change", dependency, prefix + name))
+        if changes:
+            command(install_name_tool, *changes, target)
     for _, target in reversed(pending):
         command("codesign", "--force", "--sign", "-", target)
         command("codesign", "--verify", "--strict", target)

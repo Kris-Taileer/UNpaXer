@@ -71,9 +71,12 @@ jobs:
           cargo test --locked --target ${{ matrix.target }}
       - name: Package native build
         shell: bash
-        run: >-
-          ${{ matrix.python }} bench/package_release.py
-          target/${{ matrix.target }}/release/${{ matrix.binary }} packages
+        run: |
+          ${{ matrix.python }} bench/package_release.py \
+            target/${{ matrix.target }}/release/${{ matrix.binary }} packages 2>&1 | tee package.log || {
+              { echo '```text'; tail -n 25 package.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+            }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: release-${{ matrix.platform }}
