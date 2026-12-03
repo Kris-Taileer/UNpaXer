@@ -6,7 +6,7 @@ The built-in decoders are tested on Linux x86-64, Windows x86-64, and macOS Appl
 
 ## Quick start
 
-Download a package for your platform, extract it, and run `./unpaxer --native-only unknown.bin -o extracted` from the package directory. In Windows PowerShell, use `.\unpaxer.exe`. [GitHub Releases](https://github.com/Kris-Taileer/UNpaXer/releases)
+If the release includes a package for your platform, extract it and run `./unpaxer --native-only unknown.bin -o extracted` from the package directory. In Windows PowerShell, use `.\unpaxer.exe`. [GitHub Releases](https://github.com/Kris-Taileer/UNpaXer/releases)
 
 ## Build from source
 
