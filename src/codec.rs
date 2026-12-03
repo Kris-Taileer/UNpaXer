@@ -93,7 +93,7 @@ pub(crate) fn decode(
         file: NamedTempFile::new_in(directory)?,
         size: 0,
         hash: Sha256::new(),
-        crc: Hasher::new(),
+        crc: Some(Hasher::new()),
         xxh: None,
         expected_size,
     };
@@ -170,7 +170,7 @@ pub(crate) fn decode(
             sha256: format!("{:x}", sink.hash.finalize()),
         },
         read,
-        crc: sink.crc.finalize(),
+        crc: sink.crc.expect("stream checksum enabled").finalize(),
     })
 }
 
@@ -178,7 +178,7 @@ struct Sink {
     file: NamedTempFile,
     size: u64,
     hash: Sha256,
-    crc: Hasher,
+    crc: Option<Hasher>,
     xxh: Option<twox_hash::XxHash64>,
     expected_size: Option<u64>,
 }
@@ -196,7 +196,7 @@ pub(crate) fn capture(
         file: NamedTempFile::new_in(directory)?,
         size: 0,
         hash: Sha256::new(),
-        crc: Hasher::new(),
+        crc: None,
         xxh: None,
         expected_size,
     };
@@ -220,6 +220,14 @@ pub(crate) fn capture(
 }
 
 impl Sink {
+    fn crc(&self) -> u32 {
+        self.crc
+            .as_ref()
+            .expect("stream checksum enabled")
+            .clone()
+            .finalize()
+    }
+
     fn append(&mut self, data: &[u8], budget: &mut Budget) -> Result<(), Problem> {
         if data.len() as u64 > budget.output_left {
             budget.output_left = 0;
@@ -235,7 +243,9 @@ impl Sink {
         self.file.as_file_mut().write_all(data)?;
         self.size += data.len() as u64;
         self.hash.update(data);
-        self.crc.update(data);
+        if let Some(crc) = &mut self.crc {
+            crc.update(data);
+        }
         if let Some(hash) = &mut self.xxh {
             hash.write(data);
         }
@@ -365,7 +375,7 @@ fn lzip(source: &mut impl BufRead, sink: &mut Sink, budget: &mut Budget) -> Resu
     let mut trailer = [0; 12];
     source.read_exact(&mut trailer)?;
     let size = u64::from_le_bytes(trailer[4..].try_into().unwrap());
-    if size != sink.size || le32(&trailer, 0) != sink.crc.clone().finalize() {
+    if size != sink.size || le32(&trailer, 0) != sink.crc() {
         return Err(invalid("lzip CRC or uncompressed size mismatch"));
     }
     if header[4] == 1 {
@@ -435,7 +445,7 @@ pub(crate) fn decode_zstd_seekable(
         file: NamedTempFile::new_in(directory)?,
         size: 0,
         hash: Sha256::new(),
-        crc: Hasher::new(),
+        crc: None,
         xxh: None,
         expected_size: None,
     };
@@ -691,7 +701,7 @@ fn gzip(
     inflate(source, sink, budget, false)?;
     let mut trailer = [0; 8];
     source.read_exact(&mut trailer)?;
-    if sink.crc.clone().finalize() != le32(&trailer, 0) || sink.size as u32 != le32(&trailer, 4) {
+    if sink.crc() != le32(&trailer, 0) || sink.size as u32 != le32(&trailer, 4) {
         return Err(invalid("gzip CRC or uncompressed size mismatch"));
     }
     Ok(())
