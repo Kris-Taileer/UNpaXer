@@ -3,6 +3,7 @@ name: Cross-platform CI
 on:
   push:
     branches: [main, 'codex/**']
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 
@@ -12,6 +13,7 @@ permissions:
 jobs:
   test:
     name: ${{ matrix.platform }}
+    if: github.ref_type != 'tag'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 35
     strategy:
@@ -41,7 +43,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libarchive-dev libjpeg-dev
+          sudo apt-get install -y libarchive-dev libjpeg-dev patchelf
       - name: Install macOS libraries
         if: runner.os == 'macOS'
         run: |
@@ -67,11 +69,67 @@ jobs:
         run: |
           cargo build --locked --release --target ${{ matrix.target }}
           cargo test --locked --target ${{ matrix.target }}
-      - name: Verify corpus and record findings
+      - name: Package native build
         shell: bash
         run: >-
-          ${{ matrix.python }} bench/portability.py check tests/fixtures/portable.zip
-          target/${{ matrix.target }}/release/${{ matrix.binary }} ${{ matrix.platform }}.json
+          ${{ matrix.python }} bench/package_release.py
+          target/${{ matrix.target }}/release/${{ matrix.binary }} packages
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: release-${{ matrix.platform }}
+          path: packages/*
+          if-no-files-found: error
+
+  smoke:
+    name: ${{ matrix.platform }} package
+    needs: test
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux
+            runner: ubuntu-24.04
+            binary: unpaxer
+            python: python3
+          - platform: windows
+            runner: windows-2022
+            binary: unpaxer.exe
+            python: python
+          - platform: macos
+            runner: macos-15
+            binary: unpaxer
+            python: python3
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: release-${{ matrix.platform }}
+          path: packages
+      - name: Run packaged binary
+        shell: bash
+        run: |
+          mkdir smoke
+          set -- packages/*
+          test "$#" -eq 1
+          case "$1" in
+            *.zip) ${{ matrix.python }} -m zipfile -e "$1" smoke ;;
+            *.tar.gz) tar -xzf "$1" -C smoke ;;
+            *) exit 1 ;;
+          esac
+          set -- smoke/*
+          test "$#" -eq 1
+          "$1/${{ matrix.binary }}" --version
+          ${{ matrix.python }} bench/portability.py check tests/fixtures/portable.zip \
+            "$1/${{ matrix.binary }}" ${{ matrix.platform }}.json
+      - name: Smoke test on stock Ubuntu
+        if: runner.os == 'Linux'
+        run: |
+          set -- smoke/*
+          docker run --rm --network none -v "$PWD/$1:/bundle:ro" ubuntu:24.04 /bundle/unpaxer --version
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: portability-${{ matrix.platform }}
@@ -80,7 +138,7 @@ jobs:
 
   compare:
     name: Compare unpacking results
-    needs: test
+    needs: smoke
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -96,3 +154,41 @@ jobs:
       - run: >-
           python3 bench/portability.py compare portability-results/linux.json
           portability-results/windows.json portability-results/macos.json
+
+  publish:
+    name: Publish binaries
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          commit=$(gh api "repos/$GH_REPO/commits/$GITHUB_REF_NAME" --jq .sha)
+          runs=$(gh run list --workflow ci.yml --commit "$commit" --status success --event push \
+            --json databaseId --jq '.[].databaseId')
+          verified=
+          for run in $runs; do
+            if gh run view "$run" --json jobs \
+              --jq '.jobs[] | select(.name == "Compare unpacking results" and .conclusion == "success") | .name' \
+              | grep -Fxq 'Compare unpacking results'; then
+              verified=$run
+              break
+            fi
+          done
+          test -n "$verified"
+          gh run download "$verified" --name release-linux --dir packages
+          gh run download "$verified" --name release-windows --dir packages
+          gh run download "$verified" --name release-macos --dir packages
+          cd packages
+          linux="unpaxer-$GITHUB_REF_NAME-linux-x86_64.tar.gz"
+          windows="unpaxer-$GITHUB_REF_NAME-windows-x86_64.zip"
+          macos="unpaxer-$GITHUB_REF_NAME-macos-arm64.tar.gz"
+          sha256sum "$linux" "$windows" "$macos" > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --verify-tag --latest --title "UNpaXer $GITHUB_REF_NAME" \
+            --notes 'Ready-to-run builds for Linux x86-64 (Ubuntu 24.04 baseline), Windows x86-64 and macOS Apple Silicon. Large 7z and RAR archives now use bounded streaming reads. The CLI shows a short extraction summary by default.' \
+            "$linux" "$windows" "$macos" SHA256SUMS

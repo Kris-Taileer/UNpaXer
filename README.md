@@ -6,6 +6,10 @@ The built-in decoders are tested on Linux x86-64, Windows x86-64, and macOS Appl
 
 ## Quick start
 
+Download a package for your platform, extract it, and run `./unpaxer --native-only unknown.bin -o extracted` from the package directory. In Windows PowerShell, use `.\unpaxer.exe`. [GitHub Releases](https://github.com/Kris-Taileer/UNpaXer/releases)
+
+## Build from source
+
 Install Rust, a C compiler, and the libarchive and libjpeg development packages. On Ubuntu, the library packages are `libarchive-dev` and `libjpeg-dev`.
 
 <details>
@@ -43,7 +47,7 @@ From the repository root, pass an input file and a new output directory.
 cargo run --release --locked -- --native-only unknown.bin -o extracted
 ```
 
-`report.json` records each finding's source, status, byte range when known, and any repairs or limits. Extracted files have a SHA-256 hash.
+The CLI shows an extraction summary and reports if a large input may take a while. Use `--verbose` for per-finding details. `report.json` records each finding's source, status, byte range when known, and any repairs or limits. Extracted files have a SHA-256 hash.
 
 ## What it handles today
 
