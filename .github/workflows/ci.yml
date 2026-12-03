@@ -107,6 +107,8 @@ jobs:
           esac
           set -- smoke/*
           test "$#" -eq 1
+          cmp LICENSE "$1/LICENSE"
+          cmp NOTICE "$1/NOTICE"
           "$1/${{ matrix.binary }}" --version
           ${{ matrix.python }} bench/portability.py check tests/fixtures/portable.zip \
             "$1/${{ matrix.binary }}" ${{ matrix.platform }}.json
@@ -174,6 +176,10 @@ jobs:
           windows="unpaxer-$GITHUB_REF_NAME-windows-x86_64.zip"
           macos="unpaxer-$GITHUB_REF_NAME-macos-arm64.tar.gz"
           sha256sum "$linux" "$windows" "$macos" > SHA256SUMS
+          source_url="https://github.com/$GH_REPO/archive/refs/tags/$GITHUB_REF_NAME.tar.gz"
+          notes=$(printf '%s\n\n%s\n' \
+            'Linux x86-64 (Ubuntu 24.04), Windows x86-64, macOS Apple Silicon.' \
+            "[UNpaXer source code for $GITHUB_REF_NAME]($source_url)")
           gh release create "$GITHUB_REF_NAME" --verify-tag --latest --title "UNpaXer $GITHUB_REF_NAME" \
-            --notes 'Linux x86-64 (Ubuntu 24.04), Windows x86-64, macOS Apple Silicon.' \
+            --notes "$notes" \
             "$linux" "$windows" "$macos" SHA256SUMS

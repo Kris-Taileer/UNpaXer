@@ -1,8 +1,10 @@
 [package]
 name = "unpaxer"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
-description = "Evidence-driven recursive binary extraction"
+description = "Recursively extract archives and embedded files"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/Kris-Taileer/UNpaXer"
 
 [dependencies]
 adler2 = "2"

@@ -105,6 +105,9 @@ def package(binary, destination):
         bundle.mkdir()
         executable = bundle / binary.name
         shutil.copy2(binary, executable)
+        project = Path(__file__).resolve().parents[1]
+        for document in ("LICENSE", "NOTICE"):
+            shutil.copy2(project / document, bundle / document)
         if sys.platform == "win32":
             windows(bundle)
         else:

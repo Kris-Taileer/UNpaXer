@@ -57,3 +57,7 @@ The CLI shows an extraction summary and reports if a large input may take a whil
 - ISO9660, MBR/GPT, FAT, Android sparse images, FIT firmware, and MIME attachments.
 
 Use `--json` to also print the report to stdout. On Linux, omit `--native-only` to enable optional decoders for media tracks, PDF attachments, installers, filesystems, and more. This requires `bwrap`, `prlimit`, and a format-specific tool such as FFmpeg, qpdf, 7-Zip, innoextract with tar, Sleuth Kit, or UPX.
+
+## License
+
+Copyright © 2026 Kris Taileer. Licensed under [GPL-3.0-or-later](LICENSE). See [NOTICE](NOTICE).
