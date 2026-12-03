@@ -1,8 +1,9 @@
 import argparse
-from collections import Counter
 from difflib import unified_diff
 import gzip
+from hashlib import file_digest
 import json
+from os import fstat
 from pathlib import Path
 import struct
 import subprocess
@@ -111,18 +112,20 @@ def inspect(source, target, case):
         if artifact_id == 0:
             if artifact["path"] is not None or artifact["depth"] != 0:
                 raise ValueError(f"{source.name}: invalid source artifact")
-            data = source.read_bytes()
+            path = source
             digest = case["input_sha256"]
         else:
             path = files.pop(artifact["path"], None)
             if path is None or not path.is_file() or path.is_symlink():
                 raise ValueError(f"{source.name}: invalid output path {artifact['path']!r}")
-            data = path.read_bytes()
             digest = artifact["sha256"]
             outputs.add(digest)
-        if digest != sha(data) or artifact["size"] != len(data) or artifact_id in by_id:
+        with path.open("rb") as stream:
+            size = fstat(stream.fileno()).st_size
+            actual = file_digest(stream, "sha256").hexdigest()
+        if digest != actual or artifact["size"] != size or artifact_id in by_id:
             raise ValueError(f"{source.name}: invalid artifact {artifact_id}")
-        by_id[artifact_id] = {"sha256": digest, "size": len(data), "depth": artifact["depth"]}
+        by_id[artifact_id] = {"sha256": digest, "size": size, "depth": artifact["depth"]}
     if 0 not in by_id:
         raise ValueError(f"{source.name}: missing source artifact")
     if files:
@@ -207,8 +210,7 @@ def compare(baseline, *candidates):
             print("\n".join(diff))
     if failed:
         raise SystemExit(1)
-    statuses = Counter(item["status"] for case in expected.values() for item in case["findings"])
-    print(f"Matched {len(expected)} cases across {1 + len(candidates)} targets, including {dict(sorted(statuses.items()))}")
+    print(f"Matched {len(expected)} cases across {1 + len(candidates)} targets")
 
 
 def main():
