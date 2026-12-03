@@ -467,7 +467,7 @@ pub(crate) fn locate_stored_descriptor(
     let mut window = data;
     window.length = data
         .length
-        .min(crate::archive::MAX_INPUT)
+        .min(crate::archive::MAX_BUFFERED_INPUT)
         .min(budget.decoder_left);
     let bytes = crate::archive::archive_bytes(input, window, budget)?;
     let width = if zip64 { 20 } else { 12 };

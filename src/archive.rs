@@ -16,7 +16,7 @@ pub(crate) use xar::MAGIC as XAR;
 pub(crate) const SEVEN: &[u8] = b"7z\xbc\xaf\x27\x1c";
 pub(crate) const RAR: &[u8] = b"Rar!\x1a\x07";
 pub(crate) const COMPRESS: &[u8] = b"\x1f\x9d";
-pub(crate) const MAX_INPUT: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_BUFFERED_INPUT: u64 = 64 * 1024 * 1024;
 const READ_BLOCK: usize = 64 * 1024;
 const ARCHIVE_FAILED: i64 = -25;
 const ARCHIVE_FATAL: i64 = -30;
@@ -176,9 +176,6 @@ fn seven_span(source: &mut Source<'_>) -> Result<u64, Problem> {
         begin,
         u64::from_le_bytes(header[20..28].try_into().unwrap()),
     )?;
-    if end > MAX_INPUT {
-        return Err(Problem::Limited("native archive input size"));
-    }
     if source.crc(begin, end)? != le32(&header, 28) {
         return Err(invalid("7z next-header CRC mismatch"));
     }
@@ -222,9 +219,6 @@ fn rar4_span(source: &mut Source<'_>) -> Result<u64, Problem> {
             }
         }
         next = source.end(end, data)?;
-        if next > MAX_INPUT {
-            return Err(Problem::Limited("native archive input size"));
-        }
     }
 }
 
@@ -269,9 +263,6 @@ fn rar5_span(source: &mut Source<'_>) -> Result<u64, Problem> {
             return Ok(end);
         }
         next = source.end(end, data)?;
-        if next > MAX_INPUT {
-            return Err(Problem::Limited("native archive input size"));
-        }
     }
 }
 
@@ -450,10 +441,14 @@ unsafe extern "C" fn seek_block(
         2 => source.span.length,
         _ => return ARCHIVE_FAILED,
     };
-    match base.checked_add_signed(offset) {
-        Some(position) if position <= source.span.length => {
-            source.position = position;
-            position as i64
+    match base
+        .checked_add_signed(offset)
+        .filter(|&position| position <= source.span.length)
+        .and_then(|position| i64::try_from(position).ok())
+    {
+        Some(position) => {
+            source.position = position as u64;
+            position
         }
         _ => ARCHIVE_FAILED,
     }
@@ -671,7 +666,7 @@ pub(crate) fn archive_bytes(
     span: Span,
     budget: &mut Budget,
 ) -> Result<Vec<u8>, Problem> {
-    if span.length > MAX_INPUT {
+    if span.length > MAX_BUFFERED_INPUT {
         return Err(Problem::Limited("native archive input size"));
     }
     let mut bytes = vec![0; span.length as usize];

@@ -1,14 +1,115 @@
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::process::Command;
 
 use flate2::write::{DeflateEncoder, GzEncoder, ZlibEncoder};
 use flate2::{Compression, GzBuilder};
+use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use unpaxer::{Finding, Limits, Options, Report, Span, Status, run, run_with_stego};
 
 const PAYLOAD: &[u8] = b"{\"device\":\"lab\",\"sample\":7}\n";
+
+#[test]
+fn cli_summarizes_extraction_and_keeps_details_optional() {
+    let work = tempfile::tempdir().unwrap();
+    let root = work.path().join("stream.gz");
+    fs::write(&root, gzip(PAYLOAD)).unwrap();
+    for (name, options, expected) in [
+        ("summary", &[][..], "Extracted 1 file · depth 1."),
+        ("verbose", &["--verbose"][..], "#0 +0x0 gzip Complete"),
+        (
+            "limited",
+            &["--max-output-bytes", "1"][..],
+            "Limit reached · gzip",
+        ),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_unpaxer"))
+            .arg(&root)
+            .arg("-o")
+            .arg(work.path().join(name))
+            .args(options)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.contains(expected), "{text}");
+        assert_eq!(text.contains("#0 +0x0 gzip"), name == "verbose");
+    }
+}
+
+#[test]
+fn cli_extracts_large_rar_and_warns_without_polluting_json() {
+    fn record(kind: u8, flags: u16, body: &[u8]) -> Vec<u8> {
+        let mut header = vec![kind];
+        header.extend(flags.to_le_bytes());
+        header.extend(((body.len() + 7) as u16).to_le_bytes());
+        header.extend(body);
+        let mut result = (crc32fast::hash(&header) as u16).to_le_bytes().to_vec();
+        result.extend(header);
+        result
+    }
+
+    let work = tempfile::tempdir().unwrap();
+    let input = work.path().join("large.rar");
+    let output = work.path().join("out");
+    let mut file = fs::File::create(&input).unwrap();
+    let block = [0x55; 64 * 1024];
+    let blocks = 1025;
+    let length = (block.len() * blocks) as u32;
+    let mut crc = crc32fast::Hasher::new();
+    let mut sha = Sha256::new();
+    for _ in 0..blocks {
+        crc.update(&block);
+        sha.update(block);
+    }
+    let name = b"large.bin";
+    let mut entry = Vec::new();
+    entry.extend(length.to_le_bytes());
+    entry.extend(length.to_le_bytes());
+    entry.push(3);
+    entry.extend(crc.finalize().to_le_bytes());
+    entry.extend([0; 4]);
+    entry.extend([20, 0x30]);
+    entry.extend((name.len() as u16).to_le_bytes());
+    entry.extend(0o100644u32.to_le_bytes());
+    entry.extend(name);
+    file.write_all(b"Rar!\x1a\x07\0").unwrap();
+    file.write_all(&record(0x73, 0, &[0; 6])).unwrap();
+    file.write_all(&record(0x74, 0x8000, &entry)).unwrap();
+    for _ in 0..blocks {
+        file.write_all(&block).unwrap();
+    }
+    file.write_all(&record(0x7b, 0, &[])).unwrap();
+    drop(file);
+
+    let command = Command::new(env!("CARGO_BIN_EXE_unpaxer"))
+        .arg(&input)
+        .arg("-o")
+        .arg(&output)
+        .args(["--native-only", "--json", "--max-seconds", "180"])
+        .output()
+        .unwrap();
+    assert!(command.status.success(), "{command:?}");
+    assert!(String::from_utf8_lossy(&command.stderr).contains("Extraction may take a while"));
+    let report: serde_json::Value = serde_json::from_slice(&command.stdout).unwrap();
+    assert!(report["findings"].as_array().unwrap().iter().any(|item| {
+        item["format"] == "rar4-entry" && item["status"] == "complete" && item["output"] == 1
+    }));
+    let mut actual = Sha256::new();
+    let mut extracted = fs::File::open(output.join("000001.bin")).unwrap();
+    assert_eq!(extracted.metadata().unwrap().len(), u64::from(length));
+    let mut bytes = [0; 64 * 1024];
+    loop {
+        let count = extracted.read(&mut bytes).unwrap();
+        if count == 0 {
+            break;
+        }
+        actual.update(&bytes[..count]);
+    }
+    assert_eq!(actual.finalize(), sha.finalize());
+}
 
 #[test]
 fn cli_recovers_nested_payload_from_damaged_zip_in_pe() {
