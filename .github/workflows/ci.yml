@@ -64,11 +64,8 @@ jobs:
         shell: bash
         run: |
           rustc -vV | grep -Fx 'host: ${{ matrix.target }}'
-      - name: Build and test
-        shell: bash
-        run: |
-          cargo build --locked --release --target ${{ matrix.target }}
-          cargo test --locked --target ${{ matrix.target }}
+      - name: Test release build
+        run: cargo test --locked --release --target ${{ matrix.target }}
       - name: Package native build
         shell: bash
         run: |
