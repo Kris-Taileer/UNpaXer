@@ -3,23 +3,22 @@ import os
 from pathlib import Path
 import re
 import shutil
-import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-
-def command(*args):
-    return subprocess.check_output(args, text=True, timeout=30)
+from release_licenses import brew_notices, command, linux_notices, vcpkg_notices
 
 
-def linux(binary, libraries):
+def linux(binary, libraries, licenses):
     system = re.compile(r"(?:ld-linux-x86-64|lib(?:c|m|dl|rt|pthread|resolv|util|anl))\.so\.\d+")
     for line in command("ldd", binary).splitlines():
         if "=> not found" in line:
             raise ValueError(f"missing build dependency {line.strip()}")
         fields = line.split()
         if len(fields) >= 3 and fields[1] == "=>" and not system.fullmatch(Path(fields[0]).name):
-            shutil.copy2(fields[2], libraries / fields[0])
+            library = Path(fields[2])
+            linux_notices(library, licenses)
+            shutil.copy2(library, libraries / fields[0])
     command("patchelf", "--set-rpath", "$ORIGIN/lib", binary)
     for library in libraries.iterdir():
         command("patchelf", "--set-rpath", "$ORIGIN", library)
@@ -30,8 +29,9 @@ def linux(binary, libraries):
                 raise ValueError(f"dependency outside the package {line.strip()}")
 
 
-def macos(binary, libraries):
+def macos(binary, libraries, licenses):
     brew_lib = Path(command("brew", "--prefix").strip()) / "lib"
+    cellar = Path(command("brew", "--cellar").strip()).resolve(strict=True)
     install_name_tool = Path(command("brew", "--prefix", "llvm@18").strip()) / "bin" / "llvm-install-name-tool"
     pending = [(binary, binary)]
     copied = {}
@@ -57,6 +57,7 @@ def macos(binary, libraries):
                 raise ValueError(f"conflicting libraries named {name}")
             if name not in copied:
                 bundled = libraries / name
+                brew_notices(library, cellar, licenses)
                 shutil.copy2(library, bundled)
                 bundled.chmod(0o755)
                 copied[name] = library
@@ -70,11 +71,12 @@ def macos(binary, libraries):
         command("codesign", "--verify", "--strict", target)
 
 
-def windows(libraries):
+def windows(libraries, licenses):
     prefix = Path(os.environ["UNPAXER_LIBARCHIVE_DIR"])
     dlls = list((prefix / "bin").glob("*.dll"))
     if not dlls:
         raise ValueError(f"missing Windows libraries in {prefix / 'bin'}")
+    vcpkg_notices(prefix, dlls, licenses)
     for dll in dlls:
         shutil.copy2(dll, libraries / dll.name)
     installer = Path(os.environ["ProgramFiles(x86)"]) / "Microsoft Visual Studio" / "Installer"
@@ -85,6 +87,13 @@ def windows(libraries):
     latest = max(redists, key=lambda path: tuple(map(int, path.parents[1].name.split("."))))
     for dll in latest.glob("*.dll"):
         shutil.copy2(dll, libraries / dll.name)
+    runtime = licenses / "msvc-runtime"
+    runtime.mkdir()
+    (runtime / "NOTICE").write_text(
+        "Microsoft Visual C++ runtime redistributable\n"
+        "https://learn.microsoft.com/cpp/windows/redistributing-visual-cpp-files\n",
+        encoding="utf-8",
+    )
 
 
 def package(binary, destination):
@@ -108,12 +117,13 @@ def package(binary, destination):
         project = Path(__file__).resolve().parents[1]
         for document in ("LICENSE", "NOTICE"):
             shutil.copy2(project / document, bundle / document)
+        licenses = bundle / "licenses"
         if sys.platform == "win32":
-            windows(bundle)
+            windows(bundle, licenses)
         else:
             libraries = bundle / "lib"
             libraries.mkdir()
-            (macos if sys.platform == "darwin" else linux)(executable, libraries)
+            (macos if sys.platform == "darwin" else linux)(executable, libraries, licenses)
         print(shutil.make_archive(str(destination.resolve() / name), archive_format, temporary, name))
 
 
