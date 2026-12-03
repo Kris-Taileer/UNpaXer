@@ -8,6 +8,7 @@ pub(crate) struct Reader<'a> {
     file: &'a mut File,
     span: Span,
     position: u64,
+    needs_seek: bool,
     remaining: u64,
     started: Instant,
     duration: Duration,
@@ -20,6 +21,7 @@ impl<'a> Reader<'a> {
             file,
             span,
             position: 0,
+            needs_seek: true,
             remaining: budget.decoder_left,
             started: budget.started,
             duration: budget.duration,
@@ -56,8 +58,11 @@ impl Read for Reader<'_> {
             return Err(self.limited("decoder input byte budget"));
         }
         let length = requested.min(self.remaining) as usize;
-        self.file
-            .seek(SeekFrom::Start(self.span.offset + self.position))?;
+        if self.needs_seek {
+            self.file
+                .seek(SeekFrom::Start(self.span.offset + self.position))?;
+            self.needs_seek = false;
+        }
         let count = self.file.read(&mut bytes[..length])?;
         self.position += count as u64;
         self.remaining -= count as u64;
@@ -73,7 +78,7 @@ impl Seek for Reader<'_> {
             SeekFrom::Current(delta) => self.position.checked_add_signed(delta),
             SeekFrom::End(delta) => self.span.length.checked_add_signed(delta),
         };
-        self.position = candidate
+        let next = candidate
             .filter(|&value| value <= self.span.length)
             .ok_or_else(|| {
                 io::Error::new(
@@ -81,7 +86,9 @@ impl Seek for Reader<'_> {
                     "decoder seek outside input range",
                 )
             })?;
-        Ok(self.position)
+        self.needs_seek |= next != self.position;
+        self.position = next;
+        Ok(next)
     }
 }
 
