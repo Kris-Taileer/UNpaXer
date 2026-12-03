@@ -1,5 +1,6 @@
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::marker::PhantomData;
 use std::ptr::{self, NonNull};
 use std::time::{Duration, Instant};
@@ -342,6 +343,7 @@ pub(crate) struct ArchiveInput<'a> {
     file: &'a mut File,
     span: Span,
     position: u64,
+    needs_seek: bool,
     remaining: u64,
     started: Instant,
     duration: Duration,
@@ -355,6 +357,7 @@ impl<'a> ArchiveInput<'a> {
             file,
             span,
             position: 0,
+            needs_seek: true,
             remaining: budget.decoder_left,
             started: budget.started,
             duration: budget.duration,
@@ -388,11 +391,12 @@ impl<'a> ArchiveInput<'a> {
         if length == 0 {
             return Err(Problem::Limited("decoder input byte budget"));
         }
-        read_at(
-            self.file,
-            self.span.offset + self.position,
-            &mut self.buffer[..length],
-        )?;
+        if self.needs_seek {
+            self.file
+                .seek(SeekFrom::Start(self.span.offset + self.position))?;
+            self.needs_seek = false;
+        }
+        self.file.read_exact(&mut self.buffer[..length])?;
         self.position += length as u64;
         self.remaining -= length as u64;
         Ok(length)
@@ -447,6 +451,7 @@ unsafe extern "C" fn seek_block(
         .and_then(|position| i64::try_from(position).ok())
     {
         Some(position) => {
+            source.needs_seek |= position as u64 != source.position;
             source.position = position as u64;
             position
         }
