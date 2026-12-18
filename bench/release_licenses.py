@@ -6,8 +6,8 @@ import subprocess
 import tarfile
 
 
-def command(*args):
-    return subprocess.check_output(args, text=True, timeout=30)
+def command(*args, encoding=None):
+    return subprocess.check_output(args, text=True, encoding=encoding, timeout=30)
 
 
 def license_file(name):
@@ -136,7 +136,7 @@ def vcpkg_notices(prefix, dlls, licenses):
 
 
 def go_notices(project, licenses):
-    stream = command("go", "-C", project, "list", "-deps", "-json", "./cmd/unpaxer-bridge")
+    stream = command("go", "-C", project, "list", "-deps", "-json", "./cmd/unpaxer-bridge", encoding="utf-8")
     decoder = json.JSONDecoder()
     modules = {}
     while stream.strip():
@@ -149,7 +149,7 @@ def go_notices(project, licenses):
     for name, directory in modules.items():
         files = [file for file in directory.iterdir() if license_file(file.name)]
         copy_notices(licenses / "go" / name, files)
-    goroot = Path(command("go", "-C", project, "env", "GOROOT").strip())
+    goroot = Path(command("go", "-C", project, "env", "GOROOT", encoding="utf-8").strip())
     runtime_license = goroot / "LICENSE"
     if not runtime_license.is_file():
         runtime_license = project / "packaging" / "licenses" / "go" / "LICENSE"
