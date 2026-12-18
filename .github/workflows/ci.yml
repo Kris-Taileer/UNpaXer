@@ -1,8 +1,9 @@
 name: CI
+run-name: build and test unpaxer
 
 on:
   push:
-    branches: [main, 'codex/**']
+    branches: ['**']
     tags: ['v*']
   pull_request:
   workflow_dispatch:

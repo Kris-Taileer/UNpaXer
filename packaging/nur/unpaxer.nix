@@ -4,8 +4,8 @@ callPackage ../nix/unpaxer.nix {
   src = fetchFromGitHub {
     owner = "Kris-Taileer";
     repo = "UNpaXer";
-    tag = "v0.3.2";
-    hash = "sha256-dX8aU/WWrGiEbR8ZEz/1mZigH7TjeFal6jRmTOqo56o=";
+    rev = "cb07e3e208b9c972c4015a7310f49b5903cfcfc3";
+    hash = "sha256-5dzdXv/mt3u+W1emMJJtnUfRVgSz6xuXYGOLnZZfkQ8=";
   };
   cargoHash = "sha256-b05SjcUhURssNwFV5stI37WTgHik0Cwp4yK5vVdLaaE=";
 }
