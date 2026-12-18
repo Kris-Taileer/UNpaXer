@@ -24,16 +24,19 @@ jobs:
             runner: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             binary: unpaxer
+            bridge: unpaxer-bridge
             python: python3
           - platform: windows
             runner: windows-2022
             target: x86_64-pc-windows-msvc
             binary: unpaxer.exe
+            bridge: unpaxer-bridge.exe
             python: python
           - platform: macos
             runner: macos-15
             target: aarch64-apple-darwin
             binary: unpaxer
+            bridge: unpaxer-bridge
             python: python3
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -66,11 +69,20 @@ jobs:
           rustc -vV | grep -Fx 'host: ${{ matrix.target }}'
       - name: Test release build
         run: cargo test --locked --release --target ${{ matrix.target }}
+      - name: Build recipe wrapper
+        shell: bash
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          go vet ./cmd/unpaxer-bridge
+          go test ./cmd/unpaxer-bridge
+          go build -trimpath -o "target/${{ matrix.bridge }}" ./cmd/unpaxer-bridge
       - name: Package
         shell: bash
         run: |
           ${{ matrix.python }} bench/package_release.py \
-            target/${{ matrix.target }}/release/${{ matrix.binary }} packages 2>&1 | tee package.log || {
+            target/${{ matrix.target }}/release/${{ matrix.binary }} packages \
+            --bridge target/${{ matrix.bridge }} 2>&1 | tee package.log || {
               { echo '```text'; tail -n 25 package.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
               exit 1
             }
@@ -111,6 +123,7 @@ jobs:
           cmp NOTICE "$1/NOTICE"
           test -n "$(find "$1/licenses" -type f -print -quit)"
           "$1/${{ matrix.binary }}" --version
+          "$1/${{ matrix.bridge }}" --help
           ${{ matrix.python }} bench/portability.py check tests/fixtures/portable.zip \
             "$1/${{ matrix.binary }}" ${{ matrix.platform }}.json
       - name: Test Ubuntu runtime
@@ -152,6 +165,9 @@ jobs:
       actions: read
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
       - env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -177,10 +193,14 @@ jobs:
           windows="unpaxer-$GITHUB_REF_NAME-windows-x86_64.zip"
           macos="unpaxer-$GITHUB_REF_NAME-macos-arm64.tar.gz"
           sha256sum "$linux" "$windows" "$macos" > SHA256SUMS
-          source_url="https://github.com/$GH_REPO/archive/refs/tags/$GITHUB_REF_NAME.tar.gz"
-          notes=$(printf '%s\n\n%s\n' \
-            'Linux x86-64 (Ubuntu 24.04), Windows x86-64, macOS Apple Silicon.' \
-            "[UNpaXer source code for $GITHUB_REF_NAME]($source_url)")
-          gh release create "$GITHUB_REF_NAME" --verify-tag --latest --title "UNpaXer $GITHUB_REF_NAME" \
-            --notes "$notes" \
-            "$linux" "$windows" "$macos" SHA256SUMS
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" --clobber \
+              "$linux" "$windows" "$macos" SHA256SUMS
+            gh release edit "$GITHUB_REF_NAME" --draft=false --latest \
+              --title "unpaxer $GITHUB_REF_NAME" \
+              --notes-file "$GITHUB_WORKSPACE/docs/releases/$GITHUB_REF_NAME.md"
+          else
+            gh release create "$GITHUB_REF_NAME" --verify-tag --latest --title "unpaxer $GITHUB_REF_NAME" \
+              --notes-file "$GITHUB_WORKSPACE/docs/releases/$GITHUB_REF_NAME.md" \
+              "$linux" "$windows" "$macos" SHA256SUMS
+          fi

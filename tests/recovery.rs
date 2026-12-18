@@ -3,6 +3,7 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::process::Command;
 
+use base64::{Engine as _, engine::general_purpose};
 use flate2::write::{DeflateEncoder, GzEncoder, ZlibEncoder};
 use flate2::{Compression, GzBuilder};
 use sha2::{Digest, Sha256};
@@ -2855,6 +2856,104 @@ fn legacy_lz4_stops_at_skippable_frames_and_preserves_their_payload_search() {
     );
     let (_, report) = analyze(&stream[..frame_size as usize - 1], Limits::default());
     assert_eq!(finding(&report, "lz4-legacy").status, Status::Rejected);
+}
+
+#[test]
+fn base64_decodes_into_svg_and_preserves_recipe_provenance() {
+    let svg = br#"<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg">
+        <title>ignored</title><text><tspan>case </tspan><tspan>{ o k _ 4 2 }</tspan></text>
+        </svg>"#;
+    let encoded = general_purpose::STANDARD.encode(svg);
+    let (work, report) = analyze(&gzip(encoded.as_bytes()), Limits::default());
+    let wrapped = finding(&report, "gzip");
+    let decoded = finding(&report, "base64");
+    let extracted = finding(&report, "svg-text");
+    assert_eq!(Some(decoded.source), wrapped.output);
+    assert_eq!(Some(extracted.source), decoded.output);
+    assert_eq!(
+        artifact(&work, &report, extracted.output.unwrap()),
+        b"case{ok_42}"
+    );
+    assert_eq!(extracted.profile, Some("compact-token"));
+
+    let (_, report) = analyze(b"ordinary words in an ordinary sentence", Limits::default());
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|finding| finding.format == "base64")
+    );
+
+    let (_, report) = analyze(b"Y2FzZXtvax9=", Limits::default());
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|finding| finding.format == "base64")
+    );
+}
+
+#[test]
+fn wave_lsb_uses_pcm_sample_width_and_tracks_channel_and_bit_order() {
+    let token = b"case{pcm_stereo_LSB}";
+    for (width, lsb_first, channel) in (1u16..=4).flat_map(|width| {
+        [true, false].into_iter().flat_map(move |order| {
+            [None, Some(1)]
+                .into_iter()
+                .map(move |channel| (width, order, channel))
+        })
+    }) {
+        let mut samples = Vec::new();
+        let bits = token.iter().flat_map(|byte| {
+            (0..8).map(move |bit| byte >> if lsb_first { bit } else { 7 - bit } & 1)
+        });
+        for bit in bits {
+            if channel.is_some() {
+                samples.extend_from_slice(&[0x60; 4][..usize::from(width)]);
+            }
+            let mut sample = [0x60; 4];
+            sample[0] |= bit;
+            samples.extend_from_slice(&sample[..usize::from(width)]);
+        }
+        let mut wave = b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x02\0".to_vec();
+        wave.extend_from_slice(&48000u32.to_le_bytes());
+        wave.extend_from_slice(&(48000u32 * u32::from(width) * 2).to_le_bytes());
+        wave.extend_from_slice(&(width * 2).to_le_bytes());
+        wave.extend_from_slice(&(width * 8).to_le_bytes());
+        wave.extend_from_slice(b"data");
+        wave.extend_from_slice(&(samples.len() as u32).to_le_bytes());
+        wave.extend_from_slice(&samples);
+        let len = wave.len() as u32 - 8;
+        put32(&mut wave, 4, len);
+        let (_, default) = analyze(&wave, Limits::default());
+        assert!(
+            !default
+                .findings
+                .iter()
+                .any(|finding| finding.format == "wave-lsb")
+        );
+
+        let (work, report) = analyze_stego(&wave);
+        let finding = finding(&report, "wave-lsb");
+        assert_eq!(
+            finding.span,
+            Some(Span {
+                offset: 44,
+                length: samples.len() as u64
+            })
+        );
+        assert_eq!(artifact(&work, &report, finding.output.unwrap()), token);
+        let transform = finding.stego.unwrap();
+        assert_eq!(transform.lsb_first, lsb_first);
+        assert_eq!(
+            transform.channels,
+            if channel.is_some() {
+                "channel-2"
+            } else {
+                "interleaved"
+            }
+        );
+    }
 }
 
 #[test]

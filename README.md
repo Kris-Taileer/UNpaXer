@@ -61,3 +61,39 @@ Use `--json` to also print the report to stdout. On Linux, omit `--native-only` 
 ## License
 
 Copyright © 2026 Kris Taileer. Licensed under [GPL-3.0-or-later](LICENSE). See [NOTICE](NOTICE).
+
+## nix
+
+a flake with pinned dependencies is available for linux x86-64 and macos apple silicon
+
+```sh
+nix run github:Kris-Taileer/UNpaXer -- --help
+nix build github:Kris-Taileer/UNpaXer
+nix run github:Kris-Taileer/UNpaXer#unpaxer-bridge -- --help
+nix develop
+```
+
+## recipes
+
+build the wrapper from source
+
+```sh
+go build -o target/unpaxer-bridge ./cmd/unpaxer-bridge
+```
+
+base64 and svg text are decoded automatically, use --stego for pcm wav lsb analysis
+
+```sh
+unpaxer --stego sample.wav -o extracted
+target/unpaxer-bridge plan -stego -engine ./target/release/unpaxer sample.wav
+target/unpaxer-bridge unpack -backend auto -stego -engine ./target/release/unpaxer -output extracted sample.wav
+```
+
+the wrapper collects observations from mimetype, sevenzip, zstd and the rust core, picks a route and saves recipe.json
+the native route records the decoding steps and their source artifacts
+the nix wrapper finds the rust core automatically
+for the regular release archive, pass -engine ./unpaxer
+
+svg uses a bounded xml parser, embedded code is never executed
+base64 currently handles a complete text artifact up to 1 mib
+wav lsb checks the first 8 mib of pcm samples, both bit orders and up to eight separate channels

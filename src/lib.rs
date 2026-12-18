@@ -26,6 +26,7 @@ mod sparse;
 mod squashfs;
 mod stego;
 mod tar;
+mod text_layers;
 mod upx;
 mod upx_pe;
 mod upx_rebuild;
@@ -364,6 +365,9 @@ impl Engine<'_> {
             }
         }
         self.extract_candidates(id, input, size, candidates.hits, &mut covered)?;
+        if !is_executable && !covered.covers(0, size.saturating_sub(1)) {
+            self.extract_text_layers(id, input, size)?;
+        }
         let covered = &mut covered.data;
         if !is_executable
             && !contains(covered, 0)

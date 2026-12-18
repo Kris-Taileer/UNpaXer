@@ -1,6 +1,6 @@
 [package]
 name = "unpaxer"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 description = "Recursively extract archives and embedded files"
 license = "GPL-3.0-or-later"
@@ -8,6 +8,7 @@ repository = "https://github.com/Kris-Taileer/UNpaXer"
 
 [dependencies]
 adler2 = "2"
+base64 = "0.22.1"
 bzip2 = "0.6"
 cfb = "0.14"
 clap = { version = "4.5", features = ["derive"] }

@@ -2,7 +2,8 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 
 use crate::{
-    Budget, Codec, Coverage, Engine, Finding, Problem, Span, Status, invalid, le16, le32, range,
+    Budget, Codec, Coverage, Engine, Finding, Problem, Span, Status, StegoInfo, archive, invalid,
+    le16, le32, range, stego,
 };
 
 pub(crate) const MARKER: &[u8] = b"WAVE";
@@ -85,6 +86,155 @@ impl Engine<'_> {
         }
         covered.retain_output(&entry);
         self.report.findings.extend([parent, entry]);
+        if self.report.stego_analysis && layout.format.kind == "pcm" {
+            self.extract_wave_lsb(id, input, span, &layout.format)?;
+        }
+        Ok(())
+    }
+
+    fn extract_wave_lsb(
+        &mut self,
+        id: usize,
+        input: &mut File,
+        span: Span,
+        format: &Audio,
+    ) -> io::Result<()> {
+        const INPUT_LIMIT: u64 = 8 * 1024 * 1024;
+        const CHANNELS: [&str; 8] = [
+            "channel-1",
+            "channel-2",
+            "channel-3",
+            "channel-4",
+            "channel-5",
+            "channel-6",
+            "channel-7",
+            "channel-8",
+        ];
+        let align = u64::from(format.align);
+        let length = span.length.min(INPUT_LIMIT);
+        let sampled = Span {
+            offset: span.offset,
+            length: length - length % align,
+        };
+        let width = usize::from(format.bits.div_ceil(8));
+        let mut emitted = std::collections::HashSet::new();
+        let result = (|| {
+            let audio = archive::archive_bytes(input, sampled, &mut self.budget)?;
+            let channels = usize::from(format.channels);
+            let views = std::iter::once(("interleaved", 0, width)).chain(
+                CHANNELS[..channels.min(CHANNELS.len())]
+                    .iter()
+                    .enumerate()
+                    .filter(|_| channels > 1)
+                    .map(|(channel, &name)| (name, channel * width, usize::from(format.align))),
+            );
+            for (selection, start, stride) in views {
+                let Some(samples) = audio.get(start..) else {
+                    continue;
+                };
+                let count = samples.len().div_ceil(stride) / 8;
+                if count == 0 {
+                    continue;
+                }
+                for lsb_first in [true, false] {
+                    self.budget.check_time()?;
+                    self.budget.scan_left = self
+                        .budget
+                        .scan_left
+                        .checked_sub(count as u64)
+                        .ok_or(Problem::Limited("WAVE LSB scan byte budget"))?;
+                    let mut packed = Vec::with_capacity(count);
+                    let mut bits = samples.iter().step_by(stride);
+                    for index in 0..count {
+                        if index % 16384 == 0 {
+                            self.budget.check_time()?;
+                        }
+                        let mut byte = 0;
+                        for bit in 0..8 {
+                            let shift = if lsb_first { bit } else { 7 - bit };
+                            byte |= (bits.next().unwrap() & 1) << shift;
+                        }
+                        packed.push(byte);
+                    }
+
+                    let token = stego::braced_token(&packed[..packed.len().min(4096)]);
+                    if let Some(token) = token {
+                        self.publish_wave_lsb(
+                            id,
+                            sampled,
+                            selection,
+                            lsb_first,
+                            &packed[token.clone()],
+                            token.start,
+                            "txt",
+                            "printable structured token in PCM sample bits",
+                            &mut emitted,
+                        )?;
+                        continue;
+                    }
+                    for (offset, kind) in stego::signatures(&packed) {
+                        self.budget.charge_candidate()?;
+                        match self.validate_stego(&packed[offset..], kind) {
+                            Ok((length, extension)) => self.publish_wave_lsb(
+                                id,
+                                sampled,
+                                selection,
+                                lsb_first,
+                                &packed[offset..offset + length],
+                                offset,
+                                extension,
+                                "payload structure validated in PCM sample bits",
+                                &mut emitted,
+                            )?,
+                            Err(Problem::Invalid(_) | Problem::Unsupported(_)) => {}
+                            Err(Problem::Io(error))
+                                if error.kind() == io::ErrorKind::UnexpectedEof => {}
+                            Err(error) => return Err(error),
+                        }
+                    }
+                }
+            }
+            if sampled.length < span.length {
+                return Err(Problem::Limited(
+                    "WAVE LSB analysis examines the first 8 MiB",
+                ));
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let mut finding = Finding::new(id, "wave-lsb", sampled.offset);
+            finding.span = Some(sampled);
+            finding.failed(error)?;
+            self.report.findings.push(finding);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish_wave_lsb(
+        &mut self,
+        id: usize,
+        span: Span,
+        selection: &'static str,
+        lsb_first: bool,
+        bytes: &[u8],
+        offset: usize,
+        extension: &str,
+        evidence: &'static str,
+        emitted: &mut std::collections::HashSet<usize>,
+    ) -> Result<(), Problem> {
+        let output = self.emit_bytes(id, bytes, extension)?;
+        if emitted.insert(output) {
+            let mut finding = Finding::new(id, "wave-lsb", span.offset);
+            finding.span = Some(span);
+            finding.output = Some(output);
+            let mut transform =
+                StegoInfo::new("pcm-sample-lsb", selection, "frame-order", 0, 1, lsb_first);
+            transform.derived_offset = Some(offset);
+            finding.stego = Some(transform);
+            finding.evidence.push(evidence);
+            self.report.findings.push(finding);
+        }
         Ok(())
     }
 }

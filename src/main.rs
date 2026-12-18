@@ -38,7 +38,7 @@ struct Args {
 
     #[arg(
         long,
-        help = "Search image sample bits and JPEG coefficients for hidden payloads"
+        help = "Search image samples, JPEG coefficients, and WAVE PCM bits for hidden payloads"
     )]
     stego: bool,
 

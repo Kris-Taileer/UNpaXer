@@ -510,3 +510,25 @@ pub(crate) fn text_hint(view: &[u8]) -> Option<String> {
     (end >= 32 && unique >= 8 && view[..end].contains(&b' '))
         .then(|| String::from_utf8_lossy(&view[..end]).into_owned())
 }
+
+/// Recognize a bounded printable label{value} token in derived text.
+pub(crate) fn braced_token(view: &[u8]) -> Option<std::ops::Range<usize>> {
+    for (open, _) in view.iter().enumerate().filter(|(_, byte)| **byte == b'{') {
+        let start = view[..open]
+            .iter()
+            .rposition(|byte| !byte.is_ascii_alphanumeric() && !matches!(byte, b'_' | b'-'))
+            .map_or(0, |index| index + 1);
+        if !(2..=32).contains(&(open - start)) || !view[start].is_ascii_alphabetic() {
+            continue;
+        }
+        let body = &view[open + 1..];
+        if let Some(close) = body.iter().take(129).position(|byte| {
+            !byte.is_ascii_graphic() && *byte != b' ' || matches!(byte, b'{' | b'}')
+        }) && close >= 3
+            && body[close] == b'}'
+        {
+            return Some(start..open + close + 2);
+        }
+    }
+    None
+}

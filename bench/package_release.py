@@ -6,7 +6,7 @@ import shutil
 import sys
 from tempfile import TemporaryDirectory
 
-from release_licenses import brew_notices, command, linux_notices, vcpkg_notices
+from release_licenses import brew_notices, command, go_notices, linux_notices, vcpkg_notices
 
 
 def linux(binary, libraries, licenses):
@@ -96,7 +96,7 @@ def windows(libraries, licenses):
     )
 
 
-def package(binary, destination):
+def package(binary, destination, bridge=None):
     binary = binary.resolve()
     version = command(binary, "--version").strip().removeprefix("unpaxer ")
     if not re.fullmatch(r"\d+\.\d+\.\d+", version):
@@ -114,10 +114,14 @@ def package(binary, destination):
         bundle.mkdir()
         executable = bundle / binary.name
         shutil.copy2(binary, executable)
+        if bridge is not None:
+            shutil.copy2(bridge.resolve(), bundle / bridge.name)
         project = Path(__file__).resolve().parents[1]
         for document in ("LICENSE", "NOTICE"):
             shutil.copy2(project / document, bundle / document)
         licenses = bundle / "licenses"
+        if bridge is not None:
+            go_notices(project, licenses)
         if sys.platform == "win32":
             windows(bundle, licenses)
         else:
@@ -131,8 +135,9 @@ def main():
     parser = argparse.ArgumentParser(description="Package one native UNpaXer binary and its runtime libraries.")
     parser.add_argument("binary", type=Path)
     parser.add_argument("destination", type=Path)
+    parser.add_argument("--bridge", type=Path, help="include the Go recipe wrapper")
     args = parser.parse_args()
-    package(args.binary, args.destination)
+    package(args.binary, args.destination, args.bridge)
 
 
 if __name__ == "__main__":

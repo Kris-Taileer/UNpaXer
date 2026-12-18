@@ -133,3 +133,24 @@ def vcpkg_notices(prefix, dlls, licenses):
         missing -= owned
     if missing:
         raise ValueError(f"missing vcpkg ownership for {', '.join(sorted(missing))}")
+
+
+def go_notices(project, licenses):
+    stream = command("go", "-C", project, "list", "-deps", "-json", "./cmd/unpaxer-bridge")
+    decoder = json.JSONDecoder()
+    modules = {}
+    while stream.strip():
+        package, end = decoder.raw_decode(stream.lstrip())
+        stream = stream.lstrip()[end:]
+        module = package.get("Module", {})
+        if module and not module.get("Main"):
+            module = module.get("Replace", module)
+            modules[module["Path"]] = Path(module["Dir"])
+    for name, directory in modules.items():
+        files = [file for file in directory.iterdir() if license_file(file.name)]
+        copy_notices(licenses / "go" / name, files)
+    goroot = Path(command("go", "-C", project, "env", "GOROOT").strip())
+    runtime_license = goroot / "LICENSE"
+    if not runtime_license.is_file():
+        runtime_license = project / "packaging" / "licenses" / "go" / "LICENSE"
+    copy_notices(licenses / "go" / "runtime", [runtime_license, goroot / "PATENTS"])
