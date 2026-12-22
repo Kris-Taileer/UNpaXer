@@ -370,6 +370,13 @@ impl Engine<'_> {
         self.extract_candidates(id, input, size, candidates.hits, &mut covered)?;
         if !is_executable && !covered.covers(0, size.saturating_sub(1)) {
             self.extract_text_layers(id, input, size)?;
+            if self.report.stego_analysis {
+                if let Err(error) = self.carve_text(id, input, size) {
+                    let mut finding = Finding::new(id, "text-carving", 0);
+                    finding.failed(error)?;
+                    self.report.findings.push(finding);
+                }
+            }
         }
         let covered = &mut covered.data;
         if !is_executable
@@ -1712,28 +1719,33 @@ impl Engine<'_> {
                      text,
                  }| {
                     stego::charge_view(&mut self.budget, view)?;
-                    if let Some(range) = stego::braced_token(view)
-                        && range.len() >= 10
-                        && view[range.clone()]
-                            .iter()
-                            .all(|c| c.is_ascii_alphanumeric() || b"{}_-.!".contains(c))
-                        && tokens.len() < 4
-                    {
-                        let token = String::from_utf8_lossy(&view[range.clone()]).into_owned();
-                        if tokens.insert(token.clone()) {
-                            self.budget.charge_candidate()?;
-                            let mut finding = Finding::new(id, "stego-token", span.offset);
-                            finding.span = Some(span);
-                            finding.status = Status::Heuristic;
-                            finding.detail = Some(token);
-                            transform.derived_offset = Some(range.start);
-                            finding.stego = Some(transform);
-                            finding.output = Some(self.emit_bytes(id, &view[range], "txt")?);
-                            finding
-                                .evidence
-                                .push("structured text in derived sample bytes");
-                            self.report.findings.push(finding);
+                    for hit in text_layers::find_text(view) {
+                        if tokens.contains(&hit.bytes) {
+                            continue;
                         }
+                        if tokens.len() >= 16 {
+                            continue;
+                        }
+                        self.budget.charge_candidate()?;
+                        let mut finding = Finding::new(id, hit.format, span.offset);
+                        finding.span = Some(span);
+                        finding.status = Status::Heuristic;
+                        finding.detail = Some(
+                            String::from_utf8_lossy(&hit.bytes[..hit.bytes.len().min(256)])
+                                .into_owned(),
+                        );
+                        transform.derived_offset = Some(hit.offset);
+                        transform.derived_length = Some(hit.length);
+                        finding.stego = Some(transform);
+                        let Some(output) = self.emit_text_hit(id, &hit)? else {
+                            continue;
+                        };
+                        tokens.insert(hit.bytes);
+                        finding.output = Some(output);
+                        finding
+                            .evidence
+                            .push("bounded text format recognized in derived sample bytes");
+                        self.report.findings.push(finding);
                     }
                     for (offset, payload) in matches {
                         self.budget.charge_candidate()?;

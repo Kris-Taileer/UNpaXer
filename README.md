@@ -81,7 +81,7 @@ build the wrapper from source
 go build -o target/unpaxer-bridge ./cmd/unpaxer-bridge
 ```
 
-base64 and svg text are decoded automatically, use --stego for pcm wav lsb analysis
+base64, hex and svg text are decoded automatically, use --stego for text carving and pcm wav lsb analysis
 
 ```sh
 unpaxer --stego sample.wav -o extracted
@@ -115,3 +115,7 @@ cargo run --release --locked -- --stego input -o results
 The embedded Python worker uses isolated Python mode, reads a carrier from stdin and invokes Tesseract directly. It runs with the caller's permissions. Use an isolated environment for untrusted files. It examines up to 32 carriers per run, 8 MiB per carrier and 4 million pixels per image. It checks spatial RGB bit planes, grayscale text and faint lettering on flat backgrounds. Spectrogram OCR targets horizontal monospace text. Audio analysis uses up to 2 million samples from the first channel of 8-, 16- or 32-bit integer PCM. The native PCM bit scanner also handles 24-bit samples.
 
 Candidate transcripts are saved as text and marked `heuristic` in reports and extraction recipes. Verify them against the source. JPEG recompression can erase original pixel bits, PNG chunks and appended files. Keep the original file when sharing a challenge.
+
+With `--stego`, text carving searches overlapping input windows and derived image/audio bytes for JSON objects and arrays, XML documents, HTTP(S) URLs, structured tokens, and canonical Base64 or hex with recognizable decoded contents. Outputs use the detected extension. Reports include source ranges and derived byte offsets and lengths where available. Content hashes prevent duplicate files.
+
+Text candidates are heuristic. Ordinary readable prefixes remain report hints. Image projections examine up to 1 MiB of derived bytes for text, with at most 16 distinct text outputs per carrier. File carving uses 1 MiB windows with 64 KiB overlap and the existing scan, candidate and time budgets. Encoded strings and embedded documents are bounded to 64 KiB and URLs to 4 KiB. Short structured tokens away from the beginning of a projection require at least 16 characters.

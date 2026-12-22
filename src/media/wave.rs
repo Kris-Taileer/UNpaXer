@@ -163,20 +163,33 @@ impl Engine<'_> {
                         packed.push(byte);
                     }
 
-                    let token = stego::braced_token(&packed[..packed.len().min(4096)]);
-                    if let Some(token) = token {
-                        self.publish_wave_lsb(
-                            id,
-                            sampled,
-                            selection,
-                            lsb_first,
-                            &packed[token.clone()],
-                            token.start,
-                            "txt",
-                            "printable structured token in PCM sample bits",
-                            &mut emitted,
-                        )?;
-                        continue;
+                    for hit in crate::text_layers::find_text(&packed) {
+                        self.budget.charge_candidate()?;
+                        let Some(output) = self.emit_text_hit(id, &hit)? else {
+                            continue;
+                        };
+                        if emitted.insert(output) {
+                            let mut finding = Finding::new(id, "wave-lsb", sampled.offset);
+                            finding.span = Some(sampled);
+                            finding.output = Some(output);
+                            finding.profile = Some(hit.format);
+                            finding.status = Status::Heuristic;
+                            let mut transform = StegoInfo::new(
+                                "pcm-sample-lsb",
+                                selection,
+                                "frame-order",
+                                0,
+                                1,
+                                lsb_first,
+                            );
+                            transform.derived_offset = Some(hit.offset);
+                            transform.derived_length = Some(hit.length);
+                            finding.stego = Some(transform);
+                            finding
+                                .evidence
+                                .push("recognized text format in PCM sample bits");
+                            self.report.findings.push(finding);
+                        }
                     }
                     for (offset, kind) in stego::signatures(&packed) {
                         self.budget.charge_candidate()?;

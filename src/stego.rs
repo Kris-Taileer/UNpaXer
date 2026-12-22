@@ -311,6 +311,7 @@ impl<F: FnMut(View<'_>) -> Result<(), Problem>> Projections<F> {
     ) -> Result<(), Problem> {
         const PREFIX: usize = 101;
         generate(PREFIX, &mut self.prefix);
+        generate(1024 * 1024, &mut self.packed);
         let mut generated = false;
         for shift in 0..8 {
             info.skip_bits = shift;
@@ -322,10 +323,8 @@ impl<F: FnMut(View<'_>) -> Result<(), Problem>> Projections<F> {
             };
             let matches = signatures(head);
             let text = text_hint(head);
-            let bytes = if matches.is_empty() || self.prefix.len() < PREFIX {
-                head
-            } else {
-                if !generated {
+            let bytes = {
+                if !generated && !matches.is_empty() && self.prefix.len() >= PREFIX {
                     generate(usize::MAX, &mut self.packed);
                     generated = true;
                 }
