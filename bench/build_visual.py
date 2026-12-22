@@ -43,7 +43,7 @@ def notices(destination):
         directory = destination / name
         directory.mkdir(exist_ok=True)
         for file in dist.files or []:
-            if any(part.lower().startswith(("license", "copying", "notice")) for part in file.parts):
+            if any(part.lower().startswith(("license", "copying", "notice", "sboms")) for part in file.parts):
                 source = dist.locate_file(file)
                 if source.is_file():
                     target = directory / pathlib.Path(*file.parts)

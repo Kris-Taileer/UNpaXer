@@ -151,7 +151,7 @@ jobs:
             grep -Fx "demo{image_text_42}" /tmp/ocr/*.txt
             /bundle/unpaxer --stego /fixtures/visual-morse.wav -o /tmp/morse
             grep -Fx SOSA /tmp/morse/*.txt
-          ' 
+          '
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: portability-${{ matrix.platform }}

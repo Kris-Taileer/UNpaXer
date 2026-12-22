@@ -17,7 +17,10 @@
 }:
 
 let
-  python = python3.withPackages (ps: [ ps.numpy ps.pillow ]);
+  python = python3.withPackages (ps: [
+    ps.numpy
+    ps.pillow
+  ]);
   tesseract = tesseract5.override { enableLanguages = [ "eng" ]; };
 in
 rustPlatform.buildRustPackage (finalAttrs: {
@@ -25,7 +28,10 @@ rustPlatform.buildRustPackage (finalAttrs: {
   inherit version src cargoHash;
   __structuredAttrs = true;
 
-  nativeBuildInputs = [ pkg-config makeWrapper ];
+  nativeBuildInputs = [
+    pkg-config
+    makeWrapper
+  ];
   buildInputs = [
     libarchive
     libjpeg_turbo
