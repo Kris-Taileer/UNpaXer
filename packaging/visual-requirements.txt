@@ -1,0 +1,4 @@
+numpy==2.4.4
+Pillow==12.2.0
+tesserocr==2.13.0
+pyinstaller==6.22.3

@@ -10,8 +10,31 @@ fn worker(bytes: &[u8], audio: Option<(u32, u16, u16)>, timeout: Duration) -> io
     input.write_all(bytes)?;
     input.rewind()?;
     let mut output = tempfile::tempfile()?;
-    let mut command = Command::new(if cfg!(windows) { "python" } else { "python3" });
-    command.args(["-I", "-c", include_str!("visual.py")]);
+    let executable = std::env::current_exe()?;
+    let bundled = executable
+        .parent()
+        .map(|directory| {
+            directory.join("visual").join(if cfg!(windows) {
+                "visual.exe"
+            } else {
+                "visual"
+            })
+        })
+        .filter(|path| path.is_file());
+    let mut command = if let Some(bundled) = bundled {
+        Command::new(bundled)
+    } else {
+        let python = std::env::var_os("UNPAXER_PYTHON").unwrap_or_else(|| {
+            if cfg!(windows) {
+                "python".into()
+            } else {
+                "python3".into()
+            }
+        });
+        let mut command = Command::new(python);
+        command.args(["-I", "-c", include_str!("visual.py")]);
+        command
+    };
     if let Some((rate, channels, bits)) = audio {
         command
             .arg("wave")
@@ -67,7 +90,7 @@ impl Engine<'_> {
             .budget
             .duration
             .saturating_sub(self.budget.started.elapsed())
-            .min(Duration::from_secs(8));
+            .min(Duration::from_secs(12));
         let rows = match worker(bytes, audio, timeout) {
             Ok(rows) => rows,
             Err(error) => {

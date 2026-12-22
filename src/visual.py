@@ -3,6 +3,7 @@ import io
 import itertools
 import json
 import os
+from pathlib import Path
 import re
 import string
 import subprocess
@@ -13,6 +14,7 @@ from PIL import Image, ImageDraw, ImageFont, ImageFilter
 
 TOKEN = re.compile(r"[A-Za-z][A-Za-z0-9_-]{1,31}\{[!-z|~]{3,128}\}")
 results = []
+ASSETS = Path(getattr(sys, "_MEIPASS", Path(__file__).parent if "__file__" in globals() else ".")) / "visual-assets"
 
 
 def emit(method, value, detail):
@@ -33,6 +35,8 @@ def crop(mask):
 @functools.cache
 def templates():
     path = os.getenv("UNPAXER_OCR_FONT")
+    if not path and (ASSETS / "DejaVuSansMono-Bold.ttf").is_file():
+        path = str(ASSETS / "DejaVuSansMono-Bold.ttf")
     if not path:
         path = subprocess.check_output(
             ["fc-match", "-f", "%{file}", "DejaVu Sans Mono:style=Bold"], timeout=2
@@ -124,13 +128,23 @@ def picture(data):
         a = np.asarray(im.convert("L"))
         pixel_tokens(np.asarray(im.convert("RGB")))
     try:
-        h, w = a.shape
-        pgm = f"P5\n{w} {h}\n255\n".encode() + a.tobytes()
-        text = subprocess.run(["tesseract", "stdin", "stdout", "--psm", "6"],
-                              input=pgm, capture_output=True, timeout=3, check=True).stdout.decode()
+        try:
+            import tesserocr
+        except ImportError:
+            tesserocr = None
+        if tesserocr is not None:
+            data_path = os.environ.get("TESSDATA_PREFIX", str(ASSETS))
+            with tesserocr.PyTessBaseAPI(path=data_path, lang="eng", psm=tesserocr.PSM.SINGLE_BLOCK) as api:
+                api.SetImage(Image.fromarray(a))
+                text = api.GetUTF8Text()
+        else:
+            h, w = a.shape
+            pgm = f"P5\n{w} {h}\n255\n".encode() + a.tobytes()
+            text = subprocess.run(["tesseract", "stdin", "stdout", "--psm", "6"],
+                                  input=pgm, capture_output=True, timeout=3, check=True).stdout.decode()
         for token in TOKEN.findall(text)[:8]:
             emit("image-ocr", token, "Tesseract, grayscale")
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, RuntimeError, subprocess.SubprocessError):
         emit("warning", "", "Tesseract with English data unavailable or timed out")
     hist = np.bincount(a.ravel(), minlength=256)
     mode = int(hist.argmax())
@@ -210,6 +224,14 @@ def audio(data, rate, channels, bits):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["check"]:
+        chars, masks = templates()
+        assert len(chars) == len(masks)
+        import tesserocr
+        with tesserocr.PyTessBaseAPI(path=os.environ.get("TESSDATA_PREFIX", str(ASSETS)), lang="eng"):
+            pass
+        print("visual dependencies ready")
+        sys.exit(0)
     data = sys.stdin.buffer.read(8 * 1024 * 1024)
     if sys.argv[1] == "image":
         picture(data)

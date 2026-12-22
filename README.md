@@ -102,7 +102,9 @@ wav lsb checks the first 8 mib of pcm samples, both bit orders and up to eight s
 
 Run `unpaxer --stego input -o results`. The built-in scanner checks JPEG coefficients, sample bits, PNG chunks and JPEG comments. It records multipart JPEG boundaries when the part length agrees with the carved frame. Use `--native-only` to skip external tools.
 
-For additional analysis, install Python 3.10+ with NumPy and Pillow in a virtual environment. Put Tesseract with English data and fontconfig on PATH. Install DejaVu Sans Mono Bold or point `UNPAXER_OCR_FONT` at the font file.
+Release archives include the visual runtime with all dependencies. Extract the complete archive and run `unpaxer --stego input -o results`. Nix and NUR install the runtime dependencies automatically. The macOS visual bundle requires macOS 15 or newer.
+
+For a source build, install Python 3.10+ with NumPy and Pillow in a virtual environment, Tesseract with English data and fontconfig. Install DejaVu Sans Mono Bold or point `UNPAXER_OCR_FONT` at the font file. To build the bundled visual worker, install `packaging/visual-requirements.txt` and run `python bench/build_visual.py target/visual-runtime`.
 
 ```sh
 python3 -m venv .venv
@@ -112,7 +114,7 @@ python3 -B tests/visual_test.py
 cargo run --release --locked -- --stego input -o results
 ```
 
-The embedded Python worker uses isolated Python mode, reads a carrier from stdin and invokes Tesseract directly. It runs with the caller's permissions. Use an isolated environment for untrusted files. It examines up to 32 carriers per run, 8 MiB per carrier and 4 million pixels per image. It checks spatial RGB bit planes, grayscale text and faint lettering on flat backgrounds. Spectrogram OCR targets horizontal monospace text. Audio analysis uses up to 2 million samples from the first channel of 8-, 16- or 32-bit integer PCM. The native PCM bit scanner also handles 24-bit samples.
+The visual worker reads a carrier from stdin and uses Tesseract. Source builds use isolated Python mode. It runs with the caller's permissions. Use an isolated environment for untrusted files. It examines up to 32 carriers per run, 8 MiB per carrier and 4 million pixels per image. It checks spatial RGB bit planes, grayscale text and faint lettering on flat backgrounds. Spectrogram OCR targets horizontal monospace text. Audio analysis uses up to 2 million samples from the first channel of 8-, 16- or 32-bit integer PCM. The native PCM bit scanner also handles 24-bit samples.
 
 Candidate transcripts are saved as text and marked `heuristic` in reports and extraction recipes. Verify them against the source. JPEG recompression can erase original pixel bits, PNG chunks and appended files. Keep the original file when sharing a challenge.
 
