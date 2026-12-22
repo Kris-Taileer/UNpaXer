@@ -120,6 +120,12 @@ impl Engine<'_> {
         let mut emitted = std::collections::HashSet::new();
         let result = (|| {
             let audio = archive::archive_bytes(input, sampled, &mut self.budget)?;
+            self.visual(
+                id,
+                sampled,
+                &audio,
+                Some((format.rate, format.channels, format.bits)),
+            )?;
             let channels = usize::from(format.channels);
             let views = std::iter::once(("interleaved", 0, width)).chain(
                 CHANNELS[..channels.min(CHANNELS.len())]

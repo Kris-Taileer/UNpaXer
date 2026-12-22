@@ -30,6 +30,7 @@ mod text_layers;
 mod upx;
 mod upx_pe;
 mod upx_rebuild;
+mod visual;
 mod wrp;
 mod zip;
 mod zstd_seekable;
@@ -216,6 +217,7 @@ struct Engine<'a> {
     report: Report,
     by_hash: HashMap<String, usize>,
     remuxed_media: std::collections::HashSet<usize>,
+    visual_calls: usize,
 }
 
 pub fn run(input_path: &Path, directory: &Path, limits: Limits) -> io::Result<Report> {
@@ -282,6 +284,7 @@ pub fn run_with_stego(
         },
         by_hash: HashMap::new(),
         remuxed_media: std::collections::HashSet::new(),
+        visual_calls: 0,
     };
     engine.analyze(0, &mut input)?;
 
@@ -1650,6 +1653,19 @@ impl Engine<'_> {
                 return Err(invalid("truncated image during extraction"));
             }
             let output = self.store_with_extension(id, decoded.output, image.kind.extension())?;
+            let lookback = offset.min(1024);
+            if image.kind == image::Kind::Jpeg && self.budget.scan_left >= lookback {
+                let mut header = vec![0; lookback as usize];
+                self.budget.scan_left -= lookback;
+                read_at(input, offset - lookback, &mut header)?;
+                if let Some(boundary) = jpeg::multipart_header(&header, span.length) {
+                    finding.profile = Some("multipart-mjpeg");
+                    finding.detail = Some(format!("multipart boundary {boundary}"));
+                    finding
+                        .evidence
+                        .push("JPEG extent matches multipart Content-Length");
+                }
+            }
             finding.output = Some(output);
             Ok(Some(span))
         })();
@@ -1676,9 +1692,15 @@ impl Engine<'_> {
             if kind == image::Kind::Png {
                 self.extract_idat_extras(id, span, &bytes)?;
             }
-            let Some(carrier) = stego::read(kind, &bytes)? else {
-                return Ok(());
+            let carrier = match stego::read(kind, &bytes) {
+                Ok(Some(carrier)) => carrier,
+                result => {
+                    self.visual(id, span, &bytes, None)?;
+                    return result.map(|_| ());
+                }
             };
+            let mut best_text: Option<(usize, String, StegoInfo)> = None;
+            let mut tokens = std::collections::HashSet::new();
             let mut emitted = std::collections::HashSet::new();
             let mut hints = std::collections::HashSet::new();
             stego::views(
@@ -1690,6 +1712,29 @@ impl Engine<'_> {
                      text,
                  }| {
                     stego::charge_view(&mut self.budget, view)?;
+                    if let Some(range) = stego::braced_token(view)
+                        && range.len() >= 10
+                        && view[range.clone()]
+                            .iter()
+                            .all(|c| c.is_ascii_alphanumeric() || b"{}_-.!".contains(c))
+                        && tokens.len() < 4
+                    {
+                        let token = String::from_utf8_lossy(&view[range.clone()]).into_owned();
+                        if tokens.insert(token.clone()) {
+                            self.budget.charge_candidate()?;
+                            let mut finding = Finding::new(id, "stego-token", span.offset);
+                            finding.span = Some(span);
+                            finding.status = Status::Heuristic;
+                            finding.detail = Some(token);
+                            transform.derived_offset = Some(range.start);
+                            finding.stego = Some(transform);
+                            finding.output = Some(self.emit_bytes(id, &view[range], "txt")?);
+                            finding
+                                .evidence
+                                .push("structured text in derived sample bytes");
+                            self.report.findings.push(finding);
+                        }
+                    }
                     for (offset, payload) in matches {
                         self.budget.charge_candidate()?;
                         let candidate = &view[offset..];
@@ -1731,21 +1776,24 @@ impl Engine<'_> {
                             Err(error) => return Err(error),
                         }
                     }
-                    if hints.len() < 8
-                        && let Some(text) = text
-                        && hints.insert(text.clone())
+                    if let Some((score, text)) = text
+                        && best_text.as_ref().is_none_or(|(best, _, _)| score > *best)
                     {
                         transform.derived_offset = Some(0);
-                        let mut finding = self.stego_hint(id, span, transform);
-                        finding.detail = Some(text);
-                        finding
-                            .evidence
-                            .push("printable text prefix in derived sample bytes");
-                        self.report.findings.push(finding);
+                        best_text = Some((score, text, transform));
                     }
                     Ok(())
                 },
-            )
+            )?;
+            if let Some((_, text, transform)) = best_text {
+                let mut finding = self.stego_hint(id, span, transform);
+                finding.detail = Some(text);
+                finding
+                    .evidence
+                    .push("highest ranked readable UTF-8 sample prefix");
+                self.report.findings.push(finding);
+            }
+            self.visual(id, span, &bytes, None)
         })();
         if let Err(error) = result {
             let mut finding = Finding::new(id, "stego", span.offset);
@@ -1871,10 +1919,15 @@ impl Engine<'_> {
             }
         };
         for part in parts {
+            if kind == image::Kind::Jpeg && !part.thumbnail && !self.report.stego_analysis {
+                continue;
+            }
             let mut finding = Finding::new(
                 id,
                 if part.thumbnail {
                     "exif-thumbnail"
+                } else if kind == image::Kind::Jpeg {
+                    "jpeg-comment"
                 } else {
                     "png-metadata"
                 },
